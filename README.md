@@ -11,12 +11,14 @@ Select the machine or simulation interface, the correctors to excite and the BPM
 In the GUI, configure:
 
 - Initial horizontal and vertical kick amplitudes.
+- Optionally, an initial amplitudes file that sets the initial amplitude per actuator (actuators not in the file use the common values above). CSV/text: one `name, amplitude` per line (`#` comments and a header line allowed); JSON: `{"ZH3X": 0.2, "QM15FF": {"x": 50, "y": 80}}`. Amplitudes are in the actuator's own unit (corrector unit, um for movers); a mover plane is written `QM15FF:x` / `QM15FF:y`, a mover name alone sets both planes.
+- The limits of the automatic amplitude adjustment (auto-adjust factor min / max, default 0.8 / 2.0).
 - Optional beam energy and intensity changes.
 - Maximum corrector strengths.
 - Target horizontal and vertical orbit excursions.
 - Number of iterations and output directory.
 
-During successive SysID cycles, the application adjusts the kick amplitudes to approach the target orbit excursion while respecting the configured corrector limits. The amplitudes can increase or decrease depending on the measured response.
+During successive SysID cycles, the application adjusts the kick amplitudes to approach the target orbit excursion while respecting the configured corrector limits. After each +/- pair the amplitude is multiplied by target / observed, clipped to [min, max], and smoothed as 0.8 * new + 0.2 * old, so one cycle changes it by x0.84 ... x1.8 with the default limits (0.8 * max + 0.2 in general). With no measurable orbit change the factor is 1.5 (at most the max factor). The amplitudes can increase or decrease depending on the measured response. The combined corrector + mover window (`SysID_corrector_and_mover_GUI.py`) records the file, the initial amplitude used for each actuator and the limits in `sysid_settings.json`.
 
 Monitor the response plots during acquisition. Paired positive/negative measurements are saved as `DATA*.pkl` snapshots for offline reconstruction in Response Matrix.
 

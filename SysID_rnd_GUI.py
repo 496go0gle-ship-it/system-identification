@@ -101,7 +101,7 @@ class RandomWorker(CorrectorWorker):
                 Diff = (O[-2] - O[-1]) / 2.0
                 nsamples = max(1, int(np.asarray(Op['stdx']).size))
                 Err = np.r_[np.hypot(Op['stdx'], Om['stdx']), np.hypot(Op['stdy'], Om['stdy'])] / np.sqrt(nsamples)
-                kicks[j] = update_amplitude(kicks[j], finite_abs_max(Diff[rows[plane[j]]]), target[j], max_curr[j])
+                kicks[j] = update_amplitude(kicks[j], finite_abs_max(Diff[rows[plane[j]]]), target[j], max_curr[j], self.min_scale, self.max_scale)
             if k >= n - 1:
                 R, err = fit_response(C, O, c0)
             if k >= n:
@@ -109,7 +109,7 @@ class RandomWorker(CorrectorWorker):
                     continue
                 R0 = np.abs(np.nan_to_num(R))
                 single = np.where(h, R0[:nb].max(axis=0), R0[nb:].max(axis=0)) * kicks
-                kicks = np.where(excited, [update_amplitude(*args) for args in zip(kicks, single, target, max_curr)], kicks)
+                kicks = np.where(excited, [update_amplitude(*args, self.min_scale, self.max_scale) for args in zip(kicks, single, target, max_curr)], kicks)
                 Diff, Err = R[:, j] * kicks[j], err[:, j] * kicks[j]
             for jj, i in enumerate(index):
                 (self.hkicks if h[jj] else self.vkicks)[i] = kicks[jj]

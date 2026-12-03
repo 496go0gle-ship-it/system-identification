@@ -31,7 +31,9 @@ except ImportError:
 from SysID_GUI import (
     MainWindow as CorrectorSysIDWindow,
     Worker as CorrectorWorker,
+    AMPLITUDE_SMOOTHING,
     finite_abs_max,
+    step_factor,
     update_amplitude,
 )
 from SysID_QM_GUI import QMWorker
@@ -151,6 +153,7 @@ class CombinedWorker(QMWorker):
         for index, name in enumerate(self.correctors):
             if name in self.movers:
                 self.hkicks[index], self.vkicks[index] = (float(value) for value in mover_initial_um)
+        self._apply_initial_amplitudes()  # again: the per-actuator file also overrides the mover defaults
 
     # --- run, stop and the record --------------------------------------------------------
     def run(self):
@@ -352,7 +355,7 @@ class CombinedWorker(QMWorker):
         if measured:
             self._report(diff_x, err_x, diff_y, err_y, corrector)
         observed = finite_abs_max(diff_x if plane == "x" else diff_y)
-        new_kick = 0.8 * update_amplitude(kick, observed, target, max_current) + 0.2 * kick
+        new_kick = 0.8 * update_amplitude(kick, observed, target, max_current, self.min_scale, self.max_scale) + 0.2 * kick
         print(f"  {corrector}: max|orbit change| in {plane} = {observed:.4g} {self.bpm_unit} for +/-{kick:.5g} {self.corrector_unit}; "
               f"next excitation {new_kick:.5g} {self.corrector_unit}")
         if measured:
@@ -421,7 +424,7 @@ class CombinedWorker(QMWorker):
                 self._report(diff_x, err_x, diff_y, err_y, f"{magnet}:{axis}")
             observed = max(finite_abs_max(diff_x), finite_abs_max(diff_y))
             used = amplitude
-            amplitude = 0.8 * update_amplitude(amplitude, observed, target, max_range) + 0.2 * amplitude
+            amplitude = 0.8 * update_amplitude(amplitude, observed, target, max_range, self.min_scale, self.max_scale) + 0.2 * amplitude
             print(f"  {magnet}:{axis}: max|orbit change| x = {finite_abs_max(diff_x):.4g}, y = {finite_abs_max(diff_y):.4g} {self.bpm_unit} "
                   f"for +/-{used:.1f} um; next excitation {amplitude:.1f} um")
             if measured:
@@ -459,13 +462,16 @@ class MainWindow(CorrectorSysIDWindow):
 
     def WORKER_CLASS(self, *args, **kwargs):  # called by MainWindow._launch_worker like a class
         initial_x, initial_y, range_x, range_y = self._mover_settings
-        record = self._begin_record(correctors=list(args[2]), bpms=list(args[3]), niter=args[10], folder=args[11])
-        return CombinedWorker(*args, movers=self.mover_names, mover_initial_um=(initial_x, initial_y),
-                              mover_max_range_um=(range_x, range_y), corrector_unit=self.corrs_unit,
-                              bpm_unit=self.bpm_unit, record=record, **kwargs)
+        worker = CombinedWorker(*args, movers=self.mover_names, mover_initial_um=(initial_x, initial_y),
+                                mover_max_range_um=(range_x, range_y), corrector_unit=self.corrs_unit,
+                                bpm_unit=self.bpm_unit, record=None, **kwargs)
+        # The record is begun once the worker knows the initial amplitude of every actuator.
+        worker.record = self._begin_record(correctors=list(args[2]), bpms=list(args[3]), niter=args[10], folder=args[11],
+                                           initial_amplitudes=worker.initial_amplitudes_used)
+        return worker
 
     # --- the record of each run (sysid_settings.json, sysid_log.txt) ---------------------
-    def _settings_snapshot(self, correctors, bpms, niter, folder):
+    def _settings_snapshot(self, correctors, bpms, niter, folder, initial_amplitudes=None):
         def text(name):
             widget = getattr(self, name, None)
             return widget.text() if widget is not None else None
@@ -476,6 +482,10 @@ class MainWindow(CorrectorSysIDWindow):
 
         initial_x, initial_y, range_x, range_y = self._mover_settings
         method = getattr(self, "beam_change_method_combo", None)
+        low, high = self._amplitude_scale
+        used = {}
+        for label, entry in (initial_amplitudes or {}).items():
+            used[label] = {**entry, "unit": "um" if label.split(":")[0] in self.mover_names else self.corrs_unit}
         return {
             "interface": self.interface.get_name(),
             "interface_id": f"{type(self.interface).__module__}.{type(self.interface).__name__}",
@@ -494,6 +504,11 @@ class MainWindow(CorrectorSysIDWindow):
             "max_current": [value("max_horizontal_current_spinbox"), value("max_vertical_current_spinbox")],
             "mover_initial_um": [initial_x, initial_y],
             "mover_max_range_um": [range_x, range_y],
+            "initial_amplitude_file": self._amplitude_file or None,
+            "initial_amplitudes": used,
+            "amplitude_factor_limits": [low, high],
+            "amplitude_smoothing": AMPLITUDE_SMOOTHING,
+            "amplitude_step_limits": [round(step_factor(low), 6), round(step_factor(high), 6)],
             "niter": int(niter),
             "bpm_samples": int(getattr(self.interface, "nsamples", 1) or 1),
             "mover_tolerance_um": MOVER_TOLERANCE_UM,
@@ -501,11 +516,11 @@ class MainWindow(CorrectorSysIDWindow):
             "code": code_versions(),
         }
 
-    def _begin_record(self, correctors, bpms, niter, folder):
+    def _begin_record(self, correctors, bpms, niter, folder, initial_amplitudes=None):
         try:
             resumed = any(name.startswith("DATA_") for name in os.listdir(folder))
             record = SysIDRecord(folder)
-            record.begin(self._settings_snapshot(correctors, bpms, niter, folder), resumed)
+            record.begin(self._settings_snapshot(correctors, bpms, niter, folder, initial_amplitudes), resumed)
             print(f"SysID record: {record.path}" + (" (resumed run)" if resumed else ""))
             return record
         except Exception as exc:  # the record must never stop the measurement
@@ -553,7 +568,8 @@ class MainWindow(CorrectorSysIDWindow):
                 restored.append(key)
         for widgets, key in ((("horizontal_excursion_spinbox", "vertical_excursion_spinbox"), "target_orbit_excursion"),
                              (("max_horizontal_current_spinbox", "max_vertical_current_spinbox"), "max_current"),
-                             (("mover_range_x_spinbox", "mover_range_y_spinbox"), "mover_max_range_um")):
+                             (("mover_range_x_spinbox", "mover_range_y_spinbox"), "mover_max_range_um"),
+                             (("amplitude_min_scale_spinbox", "amplitude_max_scale_spinbox"), "amplitude_factor_limits")):
             values = s.get(key) or []
             for widget, value in zip(widgets, values):
                 if value is not None:
@@ -564,6 +580,11 @@ class MainWindow(CorrectorSysIDWindow):
                               (self.mover_initial_y_input, (s.get("mover_initial_um") or [None, None])[1])):
             if value is not None:
                 widget.setText(f"{float(value):g}")
+        if "initial_amplitude_file" in s:
+            self.amplitude_file_input.setText(s.get("initial_amplitude_file") or "")
+            restored.append("initial_amplitude_file")
+            if s.get("initial_amplitude_file") and not os.path.isfile(s["initial_amplitude_file"]):
+                missing.append(f"the initial amplitudes file {s['initial_amplitude_file']} is not there any more")
         if s.get("niter") is not None:
             self.niter_number.setText(str(s["niter"]))
             restored.append("niter")

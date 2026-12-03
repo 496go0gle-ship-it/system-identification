@@ -112,7 +112,7 @@ class QMWorker(CorrectorWorker):
                         self.progress.emit(int(self.progress_value / total_steps * 100))
 
                     observed = max(finite_abs_max(diff_x), finite_abs_max(diff_y))
-                    amplitude = 0.8 * update_amplitude(amplitude, observed, target, max_range) + 0.2 * amplitude
+                    amplitude = 0.8 * update_amplitude(amplitude, observed, target, max_range, self.min_scale, self.max_scale) + 0.2 * amplitude
                     if axis == "x":
                         hkicks[index] = amplitude
                     else:
