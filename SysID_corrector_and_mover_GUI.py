@@ -30,14 +30,14 @@ import numpy as np
 
 try:
     from PyQt6.QtCore import pyqtSignal
-    from PyQt6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
-                                 QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
-                                 QWidget)
+    from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                                 QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+                                 QSpinBox, QWidget)
 except ImportError:
     from PyQt5.QtCore import pyqtSignal
-    from PyQt5.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
-                                 QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
-                                 QWidget)
+    from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
+                                 QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+                                 QSpinBox, QWidget)
 
 from SysID_GUI import (
     MainWindow as CorrectorSysIDWindow,
@@ -346,6 +346,9 @@ class CombinedWorker(QMWorker):
                   f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
                   f"|corrector| <= {s.corrector_limit:g} {self.corrector_unit}, |mover| <= {s.mover_limit_um:g} um; "
                   f"{s.max_attempts} attempt(s), raise <= x{s.max_raise:g}")
+            if not self._ict_available():
+                self.running = False
+                return
             self.noise = self._prepare_noise()
             if self.noise is None:
                 self.running = False
@@ -377,6 +380,36 @@ class CombinedWorker(QMWorker):
         self.running = False
 
     # --- response bounds: noise, beam, probe ------------------------------------------------
+    def _ict_available(self):
+        """With the ICT check on, the chosen charge monitor must be one this interface reads; else stop at START."""
+        s = self.bounds
+        if not s.ict_check:
+            return True
+        try:
+            names = [str(n) for n in self.interface.get_icts().get("names", [])]
+        except Exception as exc:
+            names, error = [], f" ({exc})"
+        else:
+            error = ""
+        if s.ict_name in names:
+            value = ab.ict_value(self.interface.get_icts([s.ict_name]), s.ict_name)
+            print(f"Beam check also from the ICT {s.ict_name}: no beam below {s.ict_min:g} (reads {value:.3g} now)")
+            return True
+        shown = ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")
+        reason = (f"the ICT '{s.ict_name}' is not read by this interface{error} (it reads: {shown or 'none'}). "
+                  f"Choose one of these, or untick 'No beam: ICT'")
+        print(f"Stopping SysID: {reason}")
+        self._abort_reason = reason
+        self.error.emit(reason)
+        return False
+
+    def _state_beam_check(self, state, settings, sigma_x=None, sigma_y=None):
+        """(ok, reason) of one state: the BPM checks (beam_check), then the ICT of the state when that check is on."""
+        ok, reason = ab.beam_check(*ab.state_shots(state, self.bpms), settings, sigma_x, sigma_y)
+        if ok and settings.ict_check:
+            ok, reason = ab.ict_check(state.get_icts(), settings)
+        return ok, reason
+
     def _prepare_noise(self):
         """The sigma table of this run: the chosen file, else the newest one in the folder, else measured now."""
         try:
@@ -418,7 +451,7 @@ class CombinedWorker(QMWorker):
         finally:
             self.interface.nsamples = old
         x, y = ab.state_shots(state, self.bpms)
-        ok, _ = ab.beam_check(x, y, self.bounds)
+        ok, _ = self._state_beam_check(state, self.bounds)
         if not ok:
             return True   # no beam now: the beam checks of the pairs will pause
         ok, reason = ab.noise_file_check(x, y, table.sigma(self.bpms, "x"), table.sigma(self.bpms, "y"),
@@ -444,14 +477,20 @@ class CombinedWorker(QMWorker):
             finally:
                 self.interface.nsamples = old
             x, y = ab.state_shots(state, self.bpms)
-            ok, reason = ab.beam_check(x, y, self.bounds)
+            ok, reason = self._state_beam_check(state, self.bounds)
             if not ok:
                 self._pause_for_beam(f"noise measurement: {reason}")
                 continue
             state_file, table_file = ab.noise_file_names(self.output_dir)
             state.save(filename=state_file)
-            table = ab.NoiseTable.from_shots(self.bpms, x, y, source=state_file,
-                                             taken_at=datetime.now().isoformat(timespec="seconds"), settings=self.bounds)
+            taken_at = datetime.now().isoformat(timespec="seconds")
+            shots_file = ab.shots_csv_name(state_file)
+            try:  # the raw shots as CSV too (layout of the BPM export xlsx), to compute sigma again in any way later
+                ab.write_shots_csv(shots_file, self.bpms, x, y, self.bpm_unit, taken_at=taken_at, icts=state.get_icts())
+            except Exception as exc:  # never stops the measurement: the shots are in the pkl as well
+                print(f"  WARNING: raw shots not written as CSV ({exc})")
+                shots_file = None
+            table = ab.NoiseTable.from_shots(self.bpms, x, y, source=state_file, taken_at=taken_at, settings=self.bounds)
             ok, reason = ab.noise_check(table, self.bpms, self.bounds)
             if not ok:
                 self._pause_for_beam(f"noise measurement: {reason}")
@@ -463,10 +502,12 @@ class CombinedWorker(QMWorker):
             table.to_csv(table_file, self.bpm_unit)
             orbit = ab.state_orbit(state, self.bpms)
             self._baseline = {"x": orbit["x"], "y": orbit["y"]}
-            print(f"  noise saved: {os.path.basename(state_file)} (shots), {os.path.basename(table_file)} (sigma)")
+            print(f"  noise saved: {os.path.basename(state_file)} (shots)"
+                  + (f", {os.path.basename(shots_file)} (shots as CSV)" if shots_file else "")
+                  + f", {os.path.basename(table_file)} (sigma)")
             if self.record is not None:
                 self.record.add_event("noise measured", {"when": when, "shots": shots, "state": state_file,
-                                                         "table": table_file})
+                                                         "shots_csv": shots_file, "table": table_file})
             return table
         return None
 
@@ -502,9 +543,8 @@ class CombinedWorker(QMWorker):
             state = self.interface.get_state()
         finally:
             self.interface.nsamples = old
-        x, y = ab.state_shots(state, self.bpms)
         sigma = (self.noise.sigma(self.bpms, "x"), self.noise.sigma(self.bpms, "y")) if self.noise is not None else (None, None)
-        ok, reason = ab.beam_check(x, y, self.bounds, *sigma)
+        ok, reason = self._state_beam_check(state, self.bounds, *sigma)
         if not ok:
             print(f"  orbit before not read again ({reason}); the earlier one is kept")
             return False
@@ -544,6 +584,10 @@ class CombinedWorker(QMWorker):
                                               base.get("x"), base.get("y"), upstream, s)
         if not beam_ok:
             return False, reason, True, amplitude
+        if s.ict_check:
+            beam_ok, reason = ab.ict_check(self.interface.get_icts([s.ict_name]), s)
+            if not beam_ok:
+                return False, f"probe: {reason}", True, amplitude
         if self._baseline is None:
             return True, "", True, amplitude
         ok, reason, safe = ab.probe_check(self.bpms, x, y, self._baseline["x"], self._baseline["y"], amplitude, s)
@@ -704,7 +748,7 @@ class CombinedWorker(QMWorker):
                             probe_problem = (reason, safe)
                             break
                     state = self.interface.get_state()
-                    ok, reason = ab.beam_check(*ab.state_shots(state, self.bpms), settings, sigma_x, sigma_y)
+                    ok, reason = self._state_beam_check(state, settings, sigma_x, sigma_y)
                     if not ok:
                         raise BeamLost(f"'{sign}' state: {reason}")
                     state.save(filename=files[sign])
@@ -1365,6 +1409,21 @@ class MainWindow(CorrectorSysIDWindow):
         self.beam_fraction_spinbox = spin(100 * d.beam_min_fraction, 1.0, 100.0, 10.0, 0,
                                           "A shot has beam when this share of the BPMs read (finite, not 0) [%].")
         self.retry_skipped_checkbox = QCheckBox("Retry actuators skipped earlier")
+        self.ict_checkbox = QCheckBox("No beam: ICT")
+        self.ict_checkbox.setChecked(d.ict_check)
+        self.ict_checkbox.setToolTip("Also no beam when this charge monitor reads below the value on the right (one read "
+                                     "per state, and one after the probe shots). The pair is then taken again as for "
+                                     "the other no-beam checks.\nOn ATF2 the DR ICT BIM:DR:nparticles read 0.29 "
+                                     "(median) and never below 0.115 with beam on 11/19-20; one read of -0.003 came with "
+                                     "the beam there (11/19 18:06), so a single low read is taken again, not paused on.")
+        self.ict_name_combo = QComboBox()
+        self.ict_name_combo.setEditable(True)
+        names = [str(n) for n in getattr(self.interface, "ict_names", []) or []]
+        self.ict_name_combo.addItems(list(dict.fromkeys([d.ict_name] + names)))
+        self.ict_name_combo.setCurrentText(d.ict_name)
+        self.ict_name_combo.setToolTip("Name of the charge monitor as the interface reads it (get_icts).")
+        self.ict_min_spinbox = spin(d.ict_min, -1e9, 1e9, 0.01, 4, "No beam when the ICT reads below this "
+                                    "(in the unit of the PV; DR ICT on 11/19-20: median 0.29, lowest with beam 0.115).")
         self.beam_scatter_spinbox = spin(d.beam_scatter_max, 3.0, 1000.0, 1.0, 1,
                                          "No beam when the readings jump around from shot to shot: median over the BPMs of "
                                          "|shot k+1 - shot k| / (sqrt2 sigma) above this in half of the shot pairs. With beam "
@@ -1418,6 +1477,14 @@ class MainWindow(CorrectorSysIDWindow):
         grid.addWidget(QLabel("then take again before pausing"), len(rows) + 1, 4)
         grid.addWidget(self.beam_retakes_spinbox, len(rows) + 1, 5)
         grid.addWidget(self.retry_skipped_checkbox, len(rows) + 2, 0, 1, 2)
+        grid.addWidget(self.ict_checkbox, len(rows) + 2, 2)
+        ict_box = QWidget()
+        ict_layout = QHBoxLayout(ict_box)
+        ict_layout.setContentsMargins(0, 0, 0, 0)
+        ict_layout.addWidget(self.ict_name_combo, 1)
+        ict_layout.addWidget(QLabel("reads below"))
+        grid.addWidget(ict_box, len(rows) + 2, 3, 1, 2)
+        grid.addWidget(self.ict_min_spinbox, len(rows) + 2, 5)
         grid.addWidget(QLabel("First amplitudes from"), len(rows) + 3, 0)
         grid.addWidget(reference_box, len(rows) + 3, 1, 1, 4)
         self.plot_window_button = QPushButton("Plot in own window")
@@ -1499,6 +1566,10 @@ class MainWindow(CorrectorSysIDWindow):
             QMessageBox.critical(self, "First amplitudes", f"Not a folder:\n{reference}")
             return False
         self._reference_folder = reference
+        ict_name = self.ict_name_combo.currentText().strip()
+        if self.ict_checkbox.isChecked() and not ict_name:
+            QMessageBox.critical(self, "No beam: ICT", "Give the name of the charge monitor, or untick 'No beam: ICT'.")
+            return False
         self._bounds_settings = ab.BoundsSettings(
             snr_min=self.snr_min_spinbox.value(), fraction_min=self.fraction_spinbox.value() / 100.0,
             reading_limit=self.reading_limit_spinbox.value(), margin=self.margin_spinbox.value(),
@@ -1510,8 +1581,25 @@ class MainWindow(CorrectorSysIDWindow):
             beam_retakes=self.beam_retakes_spinbox.value(),
             retry_skipped=self.retry_skipped_checkbox.isChecked(), noise_shots=self.noise_shots_spinbox.value(),
             noise_at_end=self.noise_end_checkbox.isChecked(),
+            ict_check=self.ict_checkbox.isChecked(), ict_name=ict_name or ab.BoundsSettings.ict_name,
+            ict_min=self.ict_min_spinbox.value(),
             check_frozen=not getattr(self.interface, "is_simulation", False))
+        self._tag_folder_with_snr()
         return True
+
+    def _tag_folder_with_snr(self):
+        """A new data folder gets the S/N lower bound at START at the end of its name (..._Orbit_SN1.5). A folder that
+        already holds files (a resumed run) keeps its name; a lower bound changed while running is in the record."""
+        text = self.working_directory_input.text().strip()
+        if not text or self._bounds_settings is None:
+            return
+        folder = os.path.expanduser(os.path.expandvars(text)).rstrip(os.sep)
+        if os.path.isdir(folder) and os.listdir(folder):
+            return
+        tagged = re.sub(r"_SN[0-9.]+$", "", folder) + f"_SN{self._bounds_settings.snr_min:g}"
+        if tagged != folder:
+            self.working_directory_input.setText(tagged)
+            print(f"Data folder: {tagged} (S/N lower bound at START in the name)")
 
     def _restore_bounds_controls(self, settings, noise_file, reference_folder=None):
         self.bounds_checkbox.setChecked(settings is not None)
@@ -1527,12 +1615,16 @@ class MainWindow(CorrectorSysIDWindow):
                                    (self.beam_fraction_spinbox, "beam_min_fraction", 100),
                                    (self.probe_shots_spinbox, "probe_shots", 1), (self.noise_shots_spinbox, "noise_shots", 1),
                                    (self.beam_scatter_spinbox, "beam_scatter_max", 1), (self.noise_max_spinbox, "noise_max", 1),
-                                   (self.beam_retakes_spinbox, "beam_retakes", 1)):
+                                   (self.beam_retakes_spinbox, "beam_retakes", 1),
+                                   (self.ict_min_spinbox, "ict_min", 1)):
             if settings.get(key) is not None:
                 value = settings[key] * scale
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
         self.retry_skipped_checkbox.setChecked(bool(settings.get("retry_skipped")))
         self.noise_end_checkbox.setChecked(bool(settings.get("noise_at_end")))
+        self.ict_checkbox.setChecked(bool(settings.get("ict_check")))
+        if settings.get("ict_name"):
+            self.ict_name_combo.setCurrentText(str(settings["ict_name"]))
         self.noise_file_input.setText(noise_file or "")
         self.reference_folder_input.setText(reference_folder or "")
 
@@ -1653,6 +1745,8 @@ class MainWindow(CorrectorSysIDWindow):
         top.tick_params(labelbottom=False)
         top.set_title(f"{info['label']}  try {info['attempt']}/{info['max_attempts']}  +/-{info['amplitude']:.4g} {info['unit']}"
                       f"  ->  {info['decision']}  ({counts})", fontsize=9)
+        top.text(0.995, 0.97, f"+/-{info['amplitude']:.4g} {info['unit']}", transform=top.transAxes, ha="right", va="top",
+                 fontsize=11, fontweight="bold", bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "0.6", "alpha": 0.9})
         top.set_ylabel("S/N", fontsize=8)
         bottom.set_ylabel(f"|reading| [{info['bpm_unit']}]", fontsize=8)
         try:

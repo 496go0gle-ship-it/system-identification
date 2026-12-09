@@ -2,11 +2,14 @@
 
 What it sets up (the same model as tests/sim_bounded_sysid.py):
   - RF-Track ATF2 Ext, aligned, QF7FF moved in y so that MQD4BFF reads about -1.3 mm (as on the machine);
-    beam jitter 0.1, BPM resolution 10 um, 10 shots per state
+    10 shots per state; BPM noise BPM by BPM as in the 11/20 14:30-14:40 table
+    (corrector-mover-bba-notes/bpm-noise/bpm-1450-1500.csv, see RealNoise in sim_bounded_sysid.py), or with
+    --model-noise (or without that file) beam jitter 0.1 and BPM resolution 10 um at every BPM
+  - a simulated DR ICT (BIM:DR:nparticles, about 0.29; near 0 while the beam is stopped) for 'No beam: ICT'
   - the SysID window with the 24 BPMs, 6 correctors and 2 movers selected, Niter 1, first amplitude 0.136 G*m
     (= 10 mA) and 100 um, Corrector limit 68 G*m (= 5 A), noise shots 300 (short, for the simulation)
   - a second small window "Simulated beam" with buttons: stop the beam (readings jump around / read 0),
-    bring it back, add a beam jump to the next recorded state
+    bring it back, add a beam jump to the next recorded state, one ICT read near 0 with the beam there
 
 Nothing here talks to the machine: the interface is the RF-Track model.
 How to use it: corrector-mover-bba-notes/sysid-bounds-sim-howto.md
@@ -15,6 +18,8 @@ Run from system-identification/:
     ../venv/bin/python tests/sim_gui_launcher.py                       # window + injector panel
     ../venv/bin/python tests/sim_gui_launcher.py --auto-events         # + the jump at ZH7X '+' and beam stop at ZV10X '-'
     ../venv/bin/python tests/sim_gui_launcher.py --reference DIR       # first amplitudes from an earlier SysID folder
+    ../venv/bin/python tests/sim_gui_launcher.py --ict                 # 'No beam: ICT' ticked (simulated DR ICT)
+    ../venv/bin/python tests/sim_gui_launcher.py --model-noise         # 10 um at every BPM instead of the table
     ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START / beam back / RESUME itself
 """
 import argparse
@@ -38,7 +43,12 @@ def parse():
     parser.add_argument("--folder", default=os.path.expanduser(f"~/CERN-Flight_Simulator-Data/SIM_ATF2_Ext_bounds_{stamp}"),
                         help="SysID folder of this run (a new one by default; give an old one to resume it)")
     parser.add_argument("--jitter", type=float, default=0.1)
-    parser.add_argument("--resolution", type=float, default=0.01, help="BPM resolution [mm]")
+    parser.add_argument("--resolution", type=float, default=0.01,
+                        help="BPM resolution [mm] (with the noise table: only for BPMs that have no value in it)")
+    parser.add_argument("--noise-table", default="",
+                        help="sigma table for the BPM noise of the model (default: the 11/20 14:30-14:40 table)")
+    parser.add_argument("--model-noise", action="store_true",
+                        help="no table: beam jitter --jitter and BPM resolution --resolution at every BPM")
     parser.add_argument("--shots", type=int, default=10, help="shots per state")
     parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
     parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
@@ -47,9 +57,11 @@ def parse():
     parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")
     parser.add_argument("--no-orbit-offset", action="store_true", help="leave QF7FF at 0 (all readings near 0)")
     parser.add_argument("--auto-events", action="store_true",
-                        help="also add the two events of the headless test: a jump at ZH7X '+', a beam stop at ZV10X '-'")
+                        help="also add the events of the headless test: a jump at ZH7X '+', a one-read beam dip at "
+                             "ZH8X '+', a beam stop at ZV10X '-'")
     parser.add_argument("--beam-off", choices=("scatter", "zeros"), default="scatter",
                         help="what the BPMs read during the automatic beam stop")
+    parser.add_argument("--ict", action="store_true", help="tick 'No beam: ICT' (the simulated DR ICT)")
     parser.add_argument("--plot-window", action="store_true",
                         help="open the monitor plot in its own window at the start (for a small screen)")
     parser.add_argument("--selftest", action="store_true",
@@ -84,6 +96,17 @@ def main():
     print("Building the RF-Track ATF2 Ext model (about 10 s)...")
     knob = 0.0 if args.no_orbit_offset else simlib.calibrate_knob()
     itf = simlib.make_interface(args.jitter, args.resolution, args.shots, knob)
+    table = "" if args.model_noise else (args.noise_table or simlib.DEFAULT_NOISE_TABLE)
+    real = None
+    if table and os.path.isfile(table):
+        print("Setting the BPM noise of the model to the table (about 10 s)...")
+        real = simlib.RealNoise(itf, table, default_mm=args.resolution)
+        for line in real.report(simlib.BPMS):
+            print(line)
+    else:
+        if table:
+            print(f"No noise table at {table}: the model noise is used")
+        print(f"BPM noise: beam jitter {args.jitter}, BPM resolution {args.resolution * 1e3:g} um at every BPM")
     orbit = simlib.mean_orbit(itf, simlib.BPMS)
     i = simlib.BPMS.index("MQD4BFF")
     print(f"QF7FF y {knob:+.1f} um: MQD4BFF reads x {orbit['x'][i]:+.3f}, y {orbit['y'][i]:+.3f} mm; "
@@ -92,9 +115,9 @@ def main():
     class Injector(simlib.Events):
         """Beam stop / beam back / one jump on demand; with auto, also the two events of the headless test."""
 
-        def __init__(self, interface, auto, mode):
-            super().__init__(interface, mode)
-            self.jump_pending = self.stop_pending = bool(auto)
+        def __init__(self, interface, auto, mode, noise=None):
+            super().__init__(interface, mode, noise=noise)
+            self.jump_pending = self.stop_pending = self.dip_pending = bool(auto)
             self.jump_next = False
 
         def get_bpms(self, names=None):
@@ -108,7 +131,7 @@ def main():
                 self.log.append(f"beam jump added to a state with {len(x)} shots (shots 6-: x +1.5 mm, y +0.8 mm)")
             return b
 
-    events = Injector(itf, args.auto_events, args.beam_off)
+    events = Injector(itf, args.auto_events, args.beam_off, noise=real)
 
     # --- the SysID window, filled in --------------------------------------------------------------
     if args.selftest:
@@ -128,6 +151,8 @@ def main():
     window.noise_shots_spinbox.setValue(args.noise_shots)
     window.snr_min_spinbox.setValue(args.snr_min)
     window.reference_folder_input.setText(args.reference)
+    window.ict_checkbox.setChecked(args.ict)
+    window.ict_name_combo.setCurrentText(simlib.SIM_ICT)
     for widget, names in ((window.correctors_list, simlib.CORRECTORS + simlib.MOVERS), (window.bpms_list, simlib.BPMS)):
         widget.clearSelection()
         for name in names:
@@ -164,10 +189,15 @@ def main():
         events.jump_next = True
         events.log.append("jump armed: added to the next state read with 10 or more shots")
 
+    def ict_glitch():
+        events.ict_glitch_reads = 1
+        events.log.append(f"the next read of the ICT {simlib.SIM_ICT} gives -0.003 (beam there, as on 11/19 18:06)")
+
     for text, action in (("Stop beam: readings jump around (expected on the machine)", lambda: stop_beam("scatter")),
                          ("Stop beam: readings 0", lambda: stop_beam("zeros")),
                          ("Beam back", beam_back),
-                         ("Beam jump in the next recorded state", arm_jump)):
+                         ("Beam jump in the next recorded state", arm_jump),
+                         ("ICT reads near 0 once (beam there)", ict_glitch)):
         button = QPushButton(text)
         button.clicked.connect(action)
         layout.addWidget(button)
@@ -221,9 +251,10 @@ def main():
                 return
             if window.thread is None and window.worker is None:
                 refresh()
-                window.grab().save(os.path.join(args.folder, "selftest_window.png"))
-                panel.grab().save(os.path.join(args.folder, "selftest_injector.png"))
-                state["code"] = summary(args.folder, events, time.time() - t0)
+                folder = os.path.expanduser(window.working_directory_input.text().strip())  # with _SN<lower bound>
+                window.grab().save(os.path.join(folder, "selftest_window.png"))
+                panel.grab().save(os.path.join(folder, "selftest_injector.png"))
+                state["code"] = summary(folder, events, time.time() - t0)
                 app.quit()
             elif time.time() - t0 > args.timeout:
                 print(f"[selftest] no end after {args.timeout:.0f} s: STOP pressed")

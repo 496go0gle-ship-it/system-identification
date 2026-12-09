@@ -296,3 +296,36 @@ def test_reference_from_folder_and_first_amplitude(tmp_path):
     nan = np.full(len(NAMES), np.nan)
     assert ab.start_amplitude(gain, sigma_x=nan, sigma_y=nan, base_x=base, base_y=base, downstream=down,
                               planes=("y",), hw_room=5.0, settings=s)["amplitude"] is None
+
+
+def test_ict_check():
+    icts = {"names": ["ext:EXTcharge", "BIM:DR:nparticles"], "charge": np.array([0.36, 0.29])}
+    off = ab.BoundsSettings()
+    assert ab.ict_check({"names": [], "charge": []}, off) == (True, "")   # off by default: never judges
+    on = ab.BoundsSettings(ict_check=True, ict_min=0.05)
+    assert ab.ict_check(icts, on)[0]
+    low = {"names": icts["names"], "charge": np.array([0.36, -0.003])}   # 11/19 18:06: one read near 0
+    ok, reason = ab.ict_check(low, on)
+    assert not ok and "BIM:DR:nparticles" in reason and "below 0.05" in reason
+    ok, reason = ab.ict_check({"names": ["BIM:DR:nparticles"], "charge": [None]}, on)  # PV without a value
+    assert not ok and "no value" in reason
+    assert np.isnan(ab.ict_value(icts, "not there"))
+
+
+def test_noise_shots_csv_round_trip(tmp_path):
+    rng = np.random.default_rng(3)
+    x = rng.normal(0.0, 0.01, (6, 3))
+    y = rng.normal(0.5, 0.002, (6, 3))
+    x[2, 1] = np.nan  # a BPM that did not read in one shot
+    path = tmp_path / "NOISE_20261209_120000_shots.csv"
+    ab.write_shots_csv(path, ["MQF1X", "MQD2X", "MQF3X"], x, y, "mm", taken_at="2026-12-09T12:00:00",
+                       icts={"names": ["BIM:DR:nparticles"], "charge": [0.29]})
+    header = open(path).readline().strip().split(",")
+    assert header[:4] == ["shot", "measurement start", "MQF1X X (um)", "MQF1X Y (um)"]
+    assert header[-1] == "BIM:DR:nparticles (one read)"
+    names, x2, y2 = ab.read_shots_csv(path, "mm")
+    assert names == ["MQF1X", "MQD2X", "MQF3X"]
+    assert np.isnan(x2[2, 1])
+    ok = np.isfinite(x)
+    assert np.allclose(x2[ok], x[ok], rtol=1e-5) and np.allclose(y2, y, rtol=1e-5)
+    assert ab.shots_csv_name("/a/NOISE_20261209_120000.pkl") == "/a/NOISE_20261209_120000_shots.csv"

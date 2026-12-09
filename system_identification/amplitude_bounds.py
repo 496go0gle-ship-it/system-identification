@@ -29,6 +29,9 @@ readings are expected to jump around from shot to shot rather than read 0. A sta
 also counts as "no beam" when the median over the BPMs of |shot k+1 - shot k| / (sqrt(2) sigma) is above
 beam_scatter_max (noise only: about 0.7) for most successive shot pairs, and the noise measurement at START
 is not used when the median sigma is above noise_max.
+With ict_check on (off by default), a state also counts as "no beam" when one charge monitor (ict_name, the DR
+ICT on ATF2) reads below ict_min. Either way the pair is taken again beam_retakes times, 1 s apart, before the
+run pauses (dips of the beam of a few shots are common).
 
 First amplitude (2026-12-09): with a reference SysID folder, the first attempt of each actuator starts from the
 amplitude that the reference response predicts for the lower bound, inside the upper bounds (start_amplitude).
@@ -91,6 +94,9 @@ class BoundsSettings:
     retry_skipped: bool = False       # on resume, measure again actuators that an earlier run skipped
     noise_shots: int = 1800           # shots of the noise measurement at START (10 min at 3.12 Hz)
     noise_at_end: bool = False        # measure the noise again when the run ends
+    ict_check: bool = False           # also judge the beam from one charge monitor (ICT) of the state (2026-12-09)
+    ict_name: str = "BIM:DR:nparticles"  # the DR ICT on ATF2 (11/19-20: median 0.29, lowest with beam 0.115)
+    ict_min: float = 0.05             # no beam when the ICT reads below this (in the unit of the PV)
 
     def as_record(self):
         return asdict(self)
@@ -212,6 +218,63 @@ def noise_file_names(folder, when=None):
             os.path.join(folder, f"{NOISE_TABLE_PREFIX}{stamp}.csv"))
 
 
+def shots_csv_name(state_file):
+    """NOISE_<stamp>.pkl -> NOISE_<stamp>_shots.csv (the raw shots of the noise measurement)."""
+    return os.path.splitext(state_file)[0] + "_shots.csv"
+
+
+def write_shots_csv(path, names, x, y, bpm_unit="mm", taken_at="", icts=None):
+    """Raw shots in the layout of the BPM export ATF2_BPM_<date>_<from>-<to>.xlsx: one row per shot, columns
+    "<BPM> X (um)" and "<BPM> Y (um)" next to each other (empty = no reading), so that the sigma can be
+    computed again in any way later (corrector-mover-bba-notes/bpm-noise/read_bpm_xlsx.py reads the same
+    columns). The first columns are the shot number and the time the measurement started; the charge monitors
+    read with the state (one read for all the shots) are in the last columns of the first row."""
+    factor = UNIT_PER_UM[bpm_unit]
+    x, y = np.atleast_2d(np.asarray(x, float)), np.atleast_2d(np.asarray(y, float))
+    ict_names = [str(n) for n in (icts or {}).get("names", [])]
+    header = ["shot", "measurement start"]
+    for name in names:
+        header += [f"{name} X (um)", f"{name} Y (um)"]
+    header += [f"{n} (one read)" for n in ict_names]
+
+    def cell(value):
+        return f"{value / factor:.6g}" if np.isfinite(value) else ""
+
+    with open(path, "w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(header)
+        for k in range(x.shape[0]):
+            row = [k + 1, taken_at if k == 0 else ""]
+            for j in range(len(names)):
+                row += [cell(x[k, j]), cell(y[k, j])]
+            if k == 0 and ict_names:
+                row += [f"{ict_value(icts, n):.6g}" for n in ict_names]
+            writer.writerow(row)
+
+
+def read_shots_csv(path, bpm_unit="mm"):
+    """(names, x, y) in the BPM unit from a file of write_shots_csv (NaN = no reading)."""
+    factor = UNIT_PER_UM[bpm_unit]
+    with open(path, newline="") as file:
+        rows = list(csv.reader(file))
+    header = rows[0]
+    names, columns = [], []
+    for i, title in enumerate(header):
+        if title.endswith(" X (um)") and i + 1 < len(header) and header[i + 1] == title[:-7] + " Y (um)":
+            names.append(title[:-7])
+            columns.append(i)
+
+    def number(text):
+        try:
+            return float(text) * factor
+        except ValueError:
+            return np.nan
+
+    x = np.array([[number(r[i]) if i < len(r) else np.nan for i in columns] for r in rows[1:]])
+    y = np.array([[number(r[i + 1]) if i + 1 < len(r) else np.nan for i in columns] for r in rows[1:]])
+    return names, x, y
+
+
 # --- where the BPMs are with respect to the actuator ----------------------------------------------
 def bpm_sides(actuator, bpm_names, sequence, mover=False):
     """(upstream, downstream, own) boolean masks over bpm_names.
@@ -283,6 +346,36 @@ def beam_check(x, y, settings, sigma_x=None, sigma_y=None):
             return False, f"all {len(x)} shots are the same reading (no new pulse)"
     if sigma_x is not None and sigma_y is not None:
         return scatter_check(x, y, sigma_x, sigma_y, settings)
+    return True, ""
+
+
+def ict_value(icts, name):
+    """Reading of the charge monitor `name` in an icts dict ({"names": [...], "charge": [...]}), NaN if absent."""
+    if not icts:
+        return float("nan")
+    names = [str(n) for n in icts.get("names", [])]
+    if name not in names:
+        return float("nan")
+    try:
+        value = float(np.ravel(np.asarray(icts.get("charge"), dtype=object))[names.index(name)])
+    except (TypeError, ValueError, IndexError):
+        return float("nan")
+    return value
+
+
+def ict_check(icts, settings):
+    """(ok, reason) from one charge monitor: not ok when it reads below ict_min or gives no number.
+
+    One read can drop for a moment with the beam there (11/19 18:06 the DR ICT read -0.003 while the BPMs read
+    the beam): the caller takes the pair again (beam_retakes, 1 s apart) before pausing, as advised for the
+    discharges upstream."""
+    if not settings.ict_check:
+        return True, ""
+    value = ict_value(icts, settings.ict_name)
+    if not math.isfinite(value):
+        return False, f"ICT {settings.ict_name} gave no value"
+    if value < settings.ict_min:
+        return False, f"ICT {settings.ict_name} reads {value:.3g} (below {settings.ict_min:g})"
     return True, ""
 
 

@@ -9,6 +9,7 @@
 Run from system-identification/:
     QT_QPA_PLATFORM=offscreen ../venv/bin/python tests/gui_bounds_check.py SIM_FOLDER OUT_DIR
 """
+import dataclasses
 import json
 import os
 import sys
@@ -84,6 +85,35 @@ def main(sim_folder, out_dir):
           f"set 1 -> {window.beam_scatter_spinbox.value():g}")
     window.beam_scatter_spinbox.setValue(7.0)
 
+    # 2026-12-09: the DR ICT as one more no-beam check (off by default), the S/N lower bound in a new folder's name
+    check("ICT check off by default", not window.ict_checkbox.isChecked()
+          and window.ict_name_combo.currentText() == "BIM:DR:nparticles")
+    window.ict_checkbox.setChecked(True)
+    window.ict_min_spinbox.setValue(0.1)
+    window._read_bounds_settings()
+    check("ICT fields reach the settings", window._bounds_settings.ict_check and window._bounds_settings.ict_min == 0.1
+          and window._bounds_settings.ict_name == "BIM:DR:nparticles")
+    window.ict_name_combo.setCurrentText("")
+    check("ICT on without a name stops START", window._read_bounds_settings() is False
+          and messages[-1][0] == "No beam: ICT")
+    window.ict_name_combo.setCurrentText("BIM:DR:nparticles")
+    window.ict_checkbox.setChecked(False)
+    window.ict_min_spinbox.setValue(ab.BoundsSettings().ict_min)
+    new_folder = os.path.join(out_dir, "SIM_new_folder_Orbit")
+    window.working_directory_input.setText(new_folder)
+    window.snr_min_spinbox.setValue(1.5)
+    window._read_bounds_settings()
+    renamed = window.working_directory_input.text()
+    window.snr_min_spinbox.setValue(2.0)
+    window._read_bounds_settings()
+    check("a new folder gets the S/N lower bound in its name", renamed == new_folder + "_SN1.5"
+          and window.working_directory_input.text() == new_folder + "_SN2", f"{renamed} -> "
+          f"{window.working_directory_input.text()}")
+    window.working_directory_input.setText(sim_folder)
+    window._read_bounds_settings()
+    check("a folder with data keeps its name", window.working_directory_input.text() == sim_folder)
+    window.snr_min_spinbox.setValue(ab.BoundsSettings().snr_min)
+
     # small screen (2026-12-09): the options scroll and the plot keeps its height; the plot opens in its own window
     window.resize(1280, 720)
     APP.processEvents()
@@ -111,6 +141,12 @@ def main(sim_folder, out_dir):
                                 np.ones(2) * 0.136, 0.5, 0.5, 0.0, 0.0, 1, sim_folder, corrector_unit="gauss*m",
                                 bpm_unit="mm", record=None, bounds=window._bounds_settings)
     worker.noise = ab.NoiseTable.from_csv(ab.newest_noise_table(sim_folder))
+    worker.bounds = dataclasses.replace(window._bounds_settings, ict_check=True, ict_name="BIM:DR:nparticles")
+    errors = []
+    worker.error.connect(errors.append)
+    check("an ICT the interface does not read stops at START", worker._ict_available() is False
+          and "not read by this interface" in worker._abort_reason, worker._abort_reason[:120])
+    worker.bounds, worker._abort_reason = window._bounds_settings, ""
     worker.bounds_report.connect(window._on_bounds_report)
     window.worker = worker
     window.snr_min_spinbox.setValue(3.0)
@@ -148,6 +184,8 @@ def main(sim_folder, out_dir):
         window.sysid_plot_popup.grab().save(png.replace(".png", "_popup.png"))
         check(f"monitor plot for {name} ({result['decision']})", os.path.isfile(png) and window._last_bounds_info is not None,
               png)
+        texts = [t.get_text() for t in window.plot_widget.figure.axes[0].texts]
+        check(f"amplitude in the upper right of the plot ({name})", any(t.startswith("+/-") for t in texts), str(texts))
     window.grab().save(os.path.join(out_dir, "window.png"))
 
     window._on_beam_lost("ZV10X: no beam on the probe")

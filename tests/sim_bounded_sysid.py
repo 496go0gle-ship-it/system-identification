@@ -9,9 +9,15 @@ What it checks (printed at the end, also in <folder>/sim_check.txt):
   6. actuators skipped with 'attempts used up' are taken again from their last amplitude when 'Retry' is ticked
   7. the accepted columns agree with the noise-free response of the model (error in units of the expected noise)
   8. the response-matrix code builds R (correctors and movers) from the folder
+  4c (with --ict) one read of the simulated DR ICT near 0 with the beam there (ZV4X '+') is taken again, no pause
+
+BPM noise: 10 um at every BPM by default; with --real-noise, BPM by BPM from a measured sigma table (RealNoise).
 
 Run from system-identification/:
     QT_QPA_PLATFORM=offscreen ../venv/bin/python tests/sim_bounded_sysid.py [--folder DIR] [--noise-shots 300]
+    ... --real-noise            sigma of corrector-mover-bba-notes/bpm-noise/bpm-1450-1500.csv (11/20 14:30-14:40)
+    ... --real-noise TABLE.csv  another table with the columns raw_um_X/Y (and sub_um_X/Y)
+    ... --ict                   also judge the beam from the simulated DR ICT
 """
 import argparse
 import dataclasses
@@ -48,6 +54,10 @@ BPMS = ["MQD2X", "MQF4X", "MQF6X", "MQF9X", "MQD10X", "MQD12X", "MQD16X", "MQD20
 CORRECTORS = ["ZH1X", "ZV4X", "ZH7X", "ZH8X", "ZV10X", "ZH1FF"]
 MOVERS = ["QF9AFF", "QD4BFF"]
 ORBIT_KNOB = ("QF7FF", 0.0, 0.0)  # (mover, x um, y um) set to put MQD4BFF y near -1.3 mm, like the real machine
+FSF = os.path.dirname(os.path.dirname(HERE))  # flight-simulator-framework
+DEFAULT_NOISE_TABLE = os.path.join(FSF, "corrector-mover-bba-notes", "bpm-noise", "bpm-1450-1500.csv")
+SIM_ICT = "BIM:DR:nparticles"  # the DR ICT of ATF2; the model has none, so Events adds one
+SIM_ICT_VALUE = 0.29           # its median on 11/19-20
 
 
 def make_interface(jitter, resolution, nsamples, knob_y):
@@ -72,11 +82,137 @@ def calibrate_knob(target_mm=-1.3):
     return 10.0 * (target_mm - y0) / (y1 - y0)
 
 
-class Events:
-    """Wraps the interface: knows the last setting, adds a beam jump or a beam stop to the BPM readings."""
+class RealNoise:
+    """BPM noise of the model set BPM by BPM to a measured sigma table (2026-12-09).
 
-    def __init__(self, itf, beam_off_mode="scatter"):
+    A measured sigma (raw_um) is the beam jitter, common to all BPMs (what the jitter subtraction removes), plus
+    the rest (sub_um, the sigma after the jitter subtraction). In the model:
+      jitter   the model's beam jitter, scaled in each plane so that at the median BPM its sigma equals the
+               correlated part sqrt(raw^2 - sub^2) of the table, then lowered until the jitter alone is not above
+               raw_um at any BPM of the table (the model's jitter is spread over the BPMs differently from the
+               machine's: in x it is large in the FF, so the median scale would make some BPMs 3.7 x too noisy;
+               the beam is rolled, so a y reading also moves with the x jitter)
+      per BPM  an uncorrelated Gaussian of sqrt(raw^2 - jitter^2), added to every shot (the BPM resolution of
+               the model is set to 0)
+    so the total sigma of each BPM equals raw_um. BPMs without a value in the table get default_mm. A simple
+    reproduction: the shot-to-shot jumps and dips of the raw data are not reproduced (Events adds those on purpose),
+    and the share of the jitter can be smaller than on the machine (report() gives both).
+    """
+
+    def __init__(self, itf, path, default_mm=0.01, shots=300):
+        raw = ab.NoiseTable.from_csv(path, "mm", kind="raw")
+        try:
+            sub = ab.NoiseTable.from_csv(path, "mm", kind="sub")
+        except ValueError:
+            sub = None
+        self.path = path
+        self.names = [str(n) for n in itf.bpms]
+        itf.lattice.set_bpm_resolution(0.0)
+        original = itf._jitter_offsets
+        scale = {"x": 1.0, "y": 1.0}
+
+        def scaled(info):
+            dx, dy, pitch, yaw = original(info)
+            return dx * scale["x"], dy * scale["y"], pitch * scale["y"], yaw * scale["x"]
+
+        itf._jitter_offsets = scaled  # (x, x') with the x scale, (y, y') with the y scale
+        # sigma of the jitter alone, from the x source (x, x') and from the y source (y, y') of the beam: the beam
+        # is rolled (x-y coupling), so a reading in y also moves with the x source
+        source = {}
+        old = itf.nsamples
+        itf.nsamples = shots
+        try:
+            for which in "xy":
+                scale.update(x=float(which == "x"), y=float(which == "y"))
+                b = itf.get_bpms()  # (call before Events wraps get_bpms)
+                source[which] = {p: np.std(np.asarray(b[p], float), axis=0, ddof=1) for p in "xy"}
+        finally:
+            itf.nsamples = old
+        table = {p: raw.sigma(self.names, p) for p in "xy"}
+        k = {}
+        for p in "xy":  # first guess per plane from its own source: the median BPM of the correlated part
+            r = table[p]
+            s_ = sub.sigma(self.names, p) if sub is not None else np.full(len(self.names), np.nan)
+            corr = np.sqrt(np.clip(r ** 2 - s_ ** 2, 0.0, None))
+            own = source[p][p]
+            use = np.isfinite(corr) & (corr > 0) & (own > 0)
+            k[p] = float(np.median(corr[use] / own[use])) if use.any() else 1.0
+        jitter = {p: np.sqrt((k["x"] * source["x"][p]) ** 2 + (k["y"] * source["y"][p]) ** 2) for p in "xy"}
+        over = max(float(np.nanmax(np.where(np.isfinite(table[p]) & (table[p] > 0), jitter[p] / table[p], 0.0)))
+                   for p in "xy")
+        if over > 1.0:  # the jitter alone must not be above the table at any BPM
+            k = {p: v / over for p, v in k.items()}
+            jitter = {p: v / over for p, v in jitter.items()}
+        scale.update(k)
+        self.scale, self.extra, self.rows = dict(k), {}, {}
+        for p in "xy":
+            r = table[p]
+            s_ = sub.sigma(self.names, p) if sub is not None else np.full(len(self.names), np.nan)
+            extra = np.sqrt(np.clip(r ** 2 - jitter[p] ** 2, 0.0, None))
+            extra[~np.isfinite(r)] = default_mm
+            self.extra[p] = dict(zip(self.names, extra))
+            self.rows[p] = {"raw": r, "sub": s_, "jitter": jitter[p], "extra": extra,
+                            "total": np.sqrt(jitter[p] ** 2 + extra ** 2)}
+
+    def add(self, b):
+        names = [str(n) for n in b["names"]]
+        x, y = np.array(b["x"], float), np.array(b["y"], float)
+        for values, p in ((x, "x"), (y, "y")):
+            sigma = np.array([self.extra[p].get(n, 0.0) for n in names])
+            values += np.random.standard_normal(values.shape) * sigma
+        return dict(b, x=x, y=y)
+
+    def report(self, names):
+        """Lines: model sigma against the table at the BPMs `names` (um), and the jitter scale."""
+        index = {n: i for i, n in enumerate(self.names)}
+        lines = [f"BPM noise from {self.path}: beam jitter x{self.scale['x']:.2f} (x), x{self.scale['y']:.2f} (y) of the "
+                 f"model's, plus an uncorrelated part per BPM (um: table raw / table after jitter subtraction / "
+                 f"model jitter / model total)"]
+        for p in "xy":
+            r = self.rows[p]
+            use = np.isfinite(r["raw"]) & np.isfinite(r["sub"])
+            if use.any():
+                table_share = np.median(1.0 - (r["sub"][use] / r["raw"][use]) ** 2)
+                model_share = np.median((r["jitter"][use] / r["total"][use]) ** 2)
+                lines.append(f"  {p}: share of the variance from the beam jitter (median over the BPMs): table "
+                             f"{table_share:.0%}, model {model_share:.0%}")
+        for p in "xy":
+            above = []
+            parts = []
+            for n in names:
+                i = index.get(n)
+                if i is None:
+                    continue
+                row = {k: v[i] * 1e3 for k, v in self.rows[p].items()}
+                parts.append(f"{n} {row['raw']:.1f}/{row['sub']:.1f}/{row['jitter']:.1f}/{row['total']:.1f}")
+                if np.isfinite(row["raw"]) and row["total"] > 1.05 * row["raw"]:
+                    above.append(n)
+            lines.append(f"  {p}: " + ", ".join(parts))
+            lines.append(f"  {p}: model above the table (jitter alone larger) at {len(above)} BPMs"
+                         + (f": {', '.join(above)}" if above else ""))
+        return lines
+
+    def write_csv(self, path):
+        import csv
+        with open(path, "w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["BPM", "plane", "table_raw_um", "table_sub_um", "model_jitter_um", "model_extra_um",
+                             "model_total_um"])
+            for p in "xy":
+                for i, n in enumerate(self.names):
+                    r = self.rows[p]
+                    writer.writerow([n, p] + [f"{r[k][i] * 1e3:.4g}" for k in ("raw", "sub", "jitter", "extra", "total")])
+
+
+class Events:
+    """Wraps the interface: knows the last setting, adds a beam jump or a beam stop to the BPM readings, the
+    per-BPM noise of a RealNoise, and a simulated DR ICT (SIM_ICT) to the charge monitors."""
+
+    def __init__(self, itf, beam_off_mode="scatter", noise=None):
         self.itf = itf
+        self.noise = noise
+        self.ict_glitch_pending = False  # one ICT read near 0 with the beam there, at ZV4X '+' (as on 11/19 18:06)
+        self.ict_glitch_reads = 0
         self.beam_off_mode = beam_off_mode  # "scatter": readings jump around (expected on the machine); "zeros"
         self.last = (None, None)
         self.before = {}
@@ -88,6 +224,27 @@ class Events:
         self.log = []
         self._set, self._move, self._bpms = itf.set_correctors, itf.apply_qmag_xyroll, itf.get_bpms
         itf.set_correctors, itf.apply_qmag_xyroll, itf.get_bpms = self.set_correctors, self.move, self.get_bpms
+        self._icts = itf.get_icts
+        itf.get_icts = self.get_icts
+
+    def get_icts(self, names=None):
+        icts = self._icts(None)
+        if self.beam_off:
+            value = abs(np.random.normal(0.0, 0.002))
+        elif self.ict_glitch_reads > 0:
+            self.ict_glitch_reads -= 1
+            value = -0.003
+            self.log.append(f"ICT {SIM_ICT} read {value} with the beam there ({time.strftime('%H:%M:%S')})")
+        else:
+            value = SIM_ICT_VALUE * (1.0 + 0.02 * np.random.standard_normal())
+        all_names = list(icts["names"]) + [SIM_ICT]
+        charge = np.append(np.asarray(icts["charge"], float), value)
+        if isinstance(names, str):
+            names = [names]
+        if names is not None:
+            keep = [i for i, n in enumerate(all_names) if n in names]
+            return {"names": [all_names[i] for i in keep], "charge": charge[keep]}
+        return {"names": all_names, "charge": charge}
 
     def set_correctors(self, names, values):
         name = names if isinstance(names, str) else names[0]
@@ -98,6 +255,9 @@ class Events:
             self.dip_pending = False
             self.dip_reads = 1
             self.log.append(f"beam dip at ZH8X '+' for one read ({time.strftime('%H:%M:%S')})")
+        if name == "ZV4X" and self.ict_glitch_pending and value > self.before[name] + 1e-12:
+            self.ict_glitch_pending = False
+            self.ict_glitch_reads = 1
         if name == "ZV10X" and self.stop_pending and value < self.before[name] - 1e-12:
             self.stop_pending = False
             self.beam_off = True
@@ -110,6 +270,8 @@ class Events:
 
     def get_bpms(self, names=None):
         b = self._bpms(names)
+        if self.noise is not None:
+            b = self.noise.add(b)
         if self.dip_reads > 0:
             self.dip_reads -= 1
             shape = np.shape(b["x"])
@@ -201,6 +363,9 @@ def main():
     parser.add_argument("--beam-off", choices=("scatter", "zeros"), default="scatter",
                         help="what the BPMs read while the beam is stopped (scatter: random +/-3 mm each shot)")
     parser.add_argument("--reference", default="", help="earlier SysID folder for the first amplitudes")
+    parser.add_argument("--real-noise", nargs="?", const=DEFAULT_NOISE_TABLE, default="",
+                        help="BPM noise BPM by BPM from this sigma table (no file: the 11/20 14:30-14:40 table)")
+    parser.add_argument("--ict", action="store_true", help="also judge the beam from the simulated DR ICT")
     args = parser.parse_args()
     folder = args.folder
     os.makedirs(folder, exist_ok=True)
@@ -208,9 +373,14 @@ def main():
 
     knob_y = calibrate_knob(-1.3)
     itf = make_interface(args.jitter, args.resolution, args.shots, knob_y)
-    events = Events(itf, args.beam_off)
+    real = RealNoise(itf, args.real_noise, default_mm=args.resolution) if args.real_noise else None
+    if real is not None:
+        real.write_csv(os.path.join(folder, "sim_noise_model.csv"))
+    events = Events(itf, args.beam_off, noise=real)
+    events.ict_glitch_pending = args.ict
     bounds = ab.BoundsSettings(corrector_limit=5.0 * GM_PER_A, noise_shots=args.noise_shots, check_frozen=True,
-                               snr_min=args.snr_min, fraction_min=args.fraction_min)
+                               snr_min=args.snr_min, fraction_min=args.fraction_min,
+                               ict_check=args.ict, ict_name=SIM_ICT, ict_min=0.05)
     initial = 0.01 * GM_PER_A  # the +/-0.01 A of 11/19 and 11/20
 
     stop = threading.Event()
@@ -252,9 +422,14 @@ def main():
 
     out(f"Simulation folder: {folder}")
     out(f"Model: RF-Track ATF2 Ext, aligned, QF7FF y {knob_y:+.1f} um (MQD4BFF y about -1.3 mm), jitter {args.jitter}, "
-        f"BPM resolution {args.resolution * 1e3:.0f} um, {args.shots} shots per state; S/N >= {args.snr_min:g} at "
+        + (f"BPM noise BPM by BPM from the table below, " if real is not None else
+           f"BPM resolution {args.resolution * 1e3:.0f} um, ")
+        + f"{args.shots} shots per state; S/N >= {args.snr_min:g} at "
         f"{args.fraction_min:.0%}; beam stop reads {args.beam_off}; first amplitudes from "
         f"{args.reference or 'the initial values'}; first START took {first['seconds']:.0f} s")
+    if real is not None:
+        for line in real.report(BPMS):
+            out(line)
     out("Injected: " + "; ".join(events.log))
     data = json.load(open(os.path.join(folder, "sysid_settings.json")))
     decisions = data.get("decisions", {})
@@ -310,6 +485,11 @@ def main():
     dip_ok = any(e.get("actuator") == "ZH8X" for e in dips) and not any("ZH8X" in e.get("reason", "") for e in beam_events)
     out(f"   beam dip at ZH8X taken again without a pause: {dip_ok} (retakes recorded: "
         f"{', '.join(str(e.get('actuator')) + ' ' + str(e.get('retake')) for e in dips)})")
+    ict_ok = None
+    if args.ict:
+        ict_ok = (any(e.get("actuator") == "ZV4X" and "ICT" in str(e.get("reason")) for e in dips)
+                  and not any("ZV4X" in e.get("reason", "") for e in beam_events))
+        out(f"   ICT read near 0 at ZV4X taken again without a pause: {ict_ok}")
     tries = sum(int(d.get("attempts") or 0) for d in decisions.values())
     out(f"   attempts in the first START: {tries} for {len(decisions)} actuator planes")
     out(f"   half pair without beam moved out: {zv10_rejected or 'none'}; final ZV10X: {decisions.get('ZV10X#0', {}).get('decision')}")
@@ -385,7 +565,8 @@ def main():
         ok8 = False
 
     out(f"\nChecks: 1 {ok1}, 2 {ok2}, 3 {jump_seen}, 4 {bool(beam_events) and bool(zv10_rejected)}, 4b {dip_ok}, "
-        f"5 {ok5}, 6 {ok6 if ok6 is not None else '(nothing to retry)'}, 8 {ok8}")
+        f"5 {ok5}, 6 {ok6 if ok6 is not None else '(nothing to retry)'}, 8 {ok8}"
+        + (f", 4c {ict_ok}" if args.ict else ""))
     with open(os.path.join(folder, "sim_check.txt"), "w") as file:
         file.write("\n".join(lines) + "\n")
 

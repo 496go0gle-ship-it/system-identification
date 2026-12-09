@@ -120,6 +120,15 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
   - "No beam: shot-to-shot >" cannot go below 3: at 1 the run stopped with beam (with beam it is about 0.7). The message names the field and the value that was passed.
   - A noise table read from a file is checked right after START against 10 shots: when 30% or more of the BPMs spread more than 3 x their file sigma (median absolute deviation, so one jump does not count), the run stops with the reason. This prevents the run in which the real-machine table was used in the simulation and 0 of 63 planes were accepted. On the 410 states of 11/19-20 it stops only on the one state where the beam was unstable for 8 shots.
   - 20 unit tests, 15 window checks and the simulation checks (with the dip retake) pass.
+- 2026-12-09 (after the experimenter's check list)
+  - The raw shots of the noise measurement are also written as CSV (`NOISE_<time>_shots.csv`), in the layout of the BPM export xlsx (one row per shot, "<BPM> X (um)", "<BPM> Y (um)"), so that sigma can be computed again in another way.
+  - "No beam: ICT" (off by default): when ticked, the ICT read once per state and once after the probe shots also counts as no beam below a threshold (0.05), and the pair is taken again 1 s later. The default name is the DR ICT `BIM:DR:nparticles` (median 0.29 on 11/19-20, lowest with beam 0.115). If the interface does not read that name, the run stops at START with the reason.
+  - A new folder gets `_SN<lower bound>` at the end of its name at START (e.g. `..._Orbit_SN1.5`). A folder that already holds files (a resumed run) keeps its name.
+  - The monitor plot shows the amplitude +/-A with its unit in the upper right.
+  - New file `plot_sysid_responses.py`: for any SysID folder, a figure of R and S/N per actuator (amplitude, decision and time in the upper right), a PDF of all of them and a CSV of the numbers.
+  - Simulation: the BPM noise of the model can follow a sigma table BPM by BPM (`sim_bounded_sysid.RealNoise`; the launcher uses the 11/20 14:30-14:40 table by default, `--model-noise` for the earlier 10 um). A simulated DR ICT (`BIM:DR:nparticles`) and a single ICT read near 0 were added.
+  - New file `tests/sim_bba_from_sysid.py`: builds R in the BBA window from a simulated SysID folder and checks that it corrects the orbit of the same model.
+  - 22 unit tests, 23 window checks, the simulation checks (real noise, ICT) and the window self-test pass.
   - New file `tests/sim_gui_launcher.py`: it opens the window on RF-Track with buttons for a beam stop and a jump, and `--selftest` runs from START to the end unattended. Also new: `tests/sim_selection/`.
   - `tests/sim_bounded_sysid.py` gains `--beam-off scatter|zeros` and `--reference`.
 - **Checked:**
