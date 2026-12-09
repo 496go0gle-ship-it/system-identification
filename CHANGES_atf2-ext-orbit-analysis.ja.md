@@ -113,6 +113,10 @@
   - シミュレーション：模型の BPM の雑音を、σ の表に BPM ごとに合わせる（`sim_bounded_sysid.RealNoise`、ランチャーは既定で 11/20 14:30〜14:40 の表。`--model-noise` で前の 10 µm）。模型の DR ICT（`BIM:DR:nparticles`）と、ICT が 1 回だけ 0 を読む出来事を足した。
   - 新しいファイル `tests/sim_bba_from_sysid.py`：シミュレーションの SysID のフォルダから BBA の窓が R を作り、同じ模型の軌道を補正できるかを確かめる。
   - 単体テスト 22 件、画面の確かめ 23 項目、シミュレーションの確かめ（実機の雑音、ICT を含む）、窓を通したセルフテストすべて通過。
+- 2026-12-09（項目 2：揺れを差し引いた読み）
+  - 新しいファイル `jitter_subtract_sysid.py`：SysID のフォルダの各 DATA の pkl に、揺れを差し引いた読み `bpms_jitter_subtracted` を足して、`<フォルダ>_jitter_subtracted` に書く（生の読みは `bpms` のまま）。方法は解析の V4（`analysis-1119-1120/scripts/js_v4.py`、`js_build.py`）と同じ。台より上流の BPM の x と y から、ほかの BPM の揺れを当てはめて引く。今のフォルダにある雑音の測定（`NOISE_*.pkl`）も当てはめに使う。台ごとに、交差検証の「引いた後の std ÷ 引く前の std」を出す。
+  - 統合版 BBA の「R from jitter-subtracted readings」（beam-based-alignment）をオンにすると、このフォルダの差し引いた読みで R を作り、記録に `response_readings` が残る。
+  - `tests/sim_bba_from_sysid.py --jitter-subtracted`：差し引いた読みの R でも補正して比べる。
   - 新しいファイル `tests/sim_gui_launcher.py`（窓を RF-Track につなぎ、ビーム停止・跳びのボタンを出す。`--selftest` で START から終わりまで自動）と `tests/sim_selection/`。`tests/sim_bounded_sysid.py` に `--beam-off scatter|zeros` と `--reference`。
 - **確認：**
   - 単体テスト 18 件、画面の確かめ 12 項目、すべて通過。

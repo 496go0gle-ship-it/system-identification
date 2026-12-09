@@ -11,12 +11,15 @@
   scenarios  "as measured": the orbit the SysID was taken on;
              "misaligned": every mover in R also offset by a random 100 um (rms, x and y, fixed seed)
   R          "measured" = what the BBA window builds from the folder; "model" = the noise-free R of the model for
-             the same columns (what a perfect SysID would give), to tell the measurement error from the rest
+             the same columns (what a perfect SysID would give), to tell the measurement error from the rest;
+             with --jitter-subtracted also "measured_js" = R from the jitter-subtracted readings
+             (jitter_subtract_sysid.py on the folder, "R from jitter-subtracted readings" ticked in the window)
 Printed per run: the true orbit (noise-free reading) at the BBA BPMs, rms and max per plane, before and after each
 iteration; also in <out>/bba_check.txt.
 
 Run from system-identification/:
     ../venv/bin/python tests/sim_bba_from_sysid.py SYSID_FOLDER [--out DIR] [--model-noise] [--iterations 10]
+        [--jitter-subtracted]
 """
 import argparse
 import contextlib
@@ -29,6 +32,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
 FSF = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(FSF, "beam-based-alignment"))
 
 import numpy as np  # noqa: E402
@@ -107,6 +111,8 @@ def main():
     parser.add_argument("--model-noise", action="store_true", help="jitter 0.1 and 10 um at every BPM, no table")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--seed", type=int, default=20261209)
+    parser.add_argument("--jitter-subtracted", action="store_true",
+                        help="also build R from the jitter-subtracted readings (jitter_subtract_sysid.py) and correct with it")
     args = parser.parse_args()
     folder = os.path.abspath(os.path.expanduser(args.folder))
     out = os.path.abspath(args.out or os.path.join(folder, "bba_check"))
@@ -146,13 +152,14 @@ def main():
                     or abs(float(np.asarray(now["ydes"], float)[0]) - (y0 + dy)) > 1e-9):  # moved by an earlier run
                 quiet(itf.apply_qmag_xyroll, str(name), x0 + dx, y0 + dy, r0)
 
-    def window(session):
+    def window(session, trajectory=folder, js=False):
         w = quiet(MainWindow, itf, session, start_state=itf.get_state())
         os.makedirs(session, exist_ok=True)
         w._session_dir = session  # what START (_save_machine_status) would make
         quiet(itf.get_state().save, filename=os.path.join(session, "machine_status.pkl"))
         w.log = lambda text: print(f"   [BBA] {text}") if ("Iteration" in text or "error" in text.lower()) else None
-        w._data_dirs["traj"] = quiet(w._find_useful_files, folder)
+        w._data_dirs["traj"] = quiet(w._find_useful_files, trajectory)
+        w.response_js_checkbox.setChecked(js)
         w._refresh_actuator_labels()
         with open(os.path.join(folder, "actuators.txt")) as file:
             wanted = {line.strip() for line in file if line.strip()}
@@ -204,15 +211,42 @@ def main():
         f"column error |R measured - R model| / |R model|: median {np.median(error):.1%}, largest "
         f"{np.max(error):.0%} ({measured_model['labels'][int(np.argmax(error))]})")
 
+    def column_error(model):
+        cols = [columns.index(c) for c in model["columns"]]
+        rows_m = [names_all.index(b) for b in model["bpms"]]
+        tx = np.column_stack([truth[j][0][rows_m] for j in cols])
+        ty = np.column_stack([truth[j][1][rows_m] for j in cols])
+        norm = np.maximum(np.linalg.norm(np.vstack([tx, ty]), axis=0), 1e-30)
+        return np.linalg.norm(np.vstack([model["Rx"] - tx, model["Ry"] - ty]), axis=0) / norm
+
+    whiches = ["measured", "model"]
+    js_folder = None
+    if args.jitter_subtracted:
+        import jitter_subtract_sysid  # noqa: E402
+        js_folder = os.path.join(out, os.path.basename(folder) + "_jitter_subtracted")
+        js_log = []
+        jitter_subtract_sysid.subtract_folder(folder, js_folder, log=js_log.append)
+        ratios = [float(line.split("before ")[1].split()[0]) for line in js_log if "after / before" in line
+                  and line.split("before ")[1].split()[0] != "nan"]
+        say(f"Jitter-subtracted readings: {js_folder}; cross-validated shot-to-shot std after / before, median over "
+            f"the actuators {np.median(ratios):.2f} (from {min(ratios):.2f} to {max(ratios):.2f})")
+        js_model = quiet(window(os.path.join(out, "bba_probe_js"), js_folder, True)._build_model, acts, bpms_sel)
+        js_error = column_error(js_model)
+        say(f"R from the jitter-subtracted readings: {len(js_model['columns'])} columns; column error median "
+            f"{np.median(js_error):.1%}, largest {np.max(js_error):.0%} "
+            f"({js_model['labels'][int(np.argmax(js_error))]}) (raw readings: median {np.median(error):.1%})")
+        whiches.insert(1, "measured_js")
+
     rng = np.random.default_rng(args.seed)
     movers = sorted({name for kind, name, _p in columns if kind == "mover"})
     misaligned = {name: tuple(rng.normal(0.0, 100.0, 2)) for name in movers}
     summary = []
     for scenario, offsets in (("as measured", {}), ("misaligned", misaligned)):
-        for which in ("measured", "model"):
+        for which in whiches:
             reset(offsets)
             x0, y0 = true_orbit(itf, bpms)
-            w = window(os.path.join(out, f"bba_{scenario.replace(' ', '_')}_{which}R"))
+            js = which == "measured_js"
+            w = window(os.path.join(out, f"bba_{scenario.replace(' ', '_')}_{which}R"), js_folder if js else folder, js)
             if which == "model":
                 built = w._build_model
 
@@ -244,6 +278,17 @@ def main():
                     w._end_run_record("finished", "")
             except Exception as exc:  # report, do not hide
                 error_text = f"stopped: {exc}"
+            try:  # what the run record says about the readings R was built from
+                import json
+                with open(w._record_path()) as file:
+                    recorded = json.load(file)
+                readings = recorded.get("settings", recorded).get("response_readings")
+                if readings is None:
+                    readings = next((r.get("settings", {}).get("response_readings") for r in recorded.get("runs", [])
+                                     if isinstance(r, dict)), None)
+                error_text += f" [record: response_readings = {readings}]"
+            except Exception as exc:
+                error_text += f" [record not read: {exc}]"
             say(f"\n{scenario}, R {which}: {len(history) - 1} step(s) in {time.time() - t0:.0f} s {error_text}")
             say("   true orbit [um]     rms x    rms y    max x    max y")
             for i, (rx, ry, mx, my) in enumerate(history):
@@ -254,7 +299,7 @@ def main():
 
     say("\nSummary (true orbit at the BBA BPMs, um: rms x / rms y, before -> after)")
     for scenario, which, first, last, steps in summary:
-        say(f"   {scenario:<12} R {which:<9} {first[0] * 1e3:7.1f} / {first[1] * 1e3:7.1f}  ->  "
+        say(f"   {scenario:<12} R {which:<11} {first[0] * 1e3:7.1f} / {first[1] * 1e3:7.1f}  ->  "
             f"{last[0] * 1e3:7.1f} / {last[1] * 1e3:7.1f}   ({steps} steps)")
     with open(os.path.join(out, "bba_check.txt"), "w") as file:
         file.write("\n".join(lines) + "\n")

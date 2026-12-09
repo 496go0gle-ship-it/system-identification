@@ -129,6 +129,10 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
   - Simulation: the BPM noise of the model can follow a sigma table BPM by BPM (`sim_bounded_sysid.RealNoise`; the launcher uses the 11/20 14:30-14:40 table by default, `--model-noise` for the earlier 10 um). A simulated DR ICT (`BIM:DR:nparticles`) and a single ICT read near 0 were added.
   - New file `tests/sim_bba_from_sysid.py`: builds R in the BBA window from a simulated SysID folder and checks that it corrects the orbit of the same model.
   - 22 unit tests, 23 window checks, the simulation checks (real noise, ICT) and the window self-test pass.
+- 2026-12-09 (item 2: jitter-subtracted readings)
+  - New `jitter_subtract_sysid.py`: adds the jitter-subtracted readings `bpms_jitter_subtracted` to every DATA pkl of a SysID folder and writes them to `<folder>_jitter_subtracted` (the raw readings stay in `bpms`). Same method as V4 of the analysis (`analysis-1119-1120/scripts/js_v4.py`, `js_build.py`): the jitter at the other BPMs is fitted from the x and y of the BPMs upstream of the actuator and subtracted; the folder's noise measurement (`NOISE_*.pkl`) is used in the fit too. Prints the cross-validated std after / before per actuator.
+  - With "R from jitter-subtracted readings" ticked in the combined BBA (beam-based-alignment), R is built from those readings and `response_readings` is recorded.
+  - `tests/sim_bba_from_sysid.py --jitter-subtracted`: also corrects with the R from the subtracted readings.
   - New file `tests/sim_gui_launcher.py`: it opens the window on RF-Track with buttons for a beam stop and a jump, and `--selftest` runs from START to the end unattended. Also new: `tests/sim_selection/`.
   - `tests/sim_bounded_sysid.py` gains `--beam-off scatter|zeros` and `--reference`.
 - **Checked:**
