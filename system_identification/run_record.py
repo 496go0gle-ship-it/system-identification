@@ -7,6 +7,11 @@ In the SysID data folder:
                                 did not reach the end
                         "excitations": one entry per measured +/- pair (kick, largest orbit change and where,
                                 its signal-to-noise, the next kick)
+                        "decisions": with response bounds, the latest decision per actuator and iteration
+                                ("ZV4X#0", "QM15FF:x#0"): accepted / retry / skipped, reason, attempts, amplitude;
+                                "final" false means the actuator is still being measured (used to resume)
+                        "events": with response bounds, the noise measurement, no beam, a probe above the
+                                reading limit, an old half pair moved out
   sysid_log.txt         every line printed while the measurement runs, with the time
 
 Writing the record never stops the measurement: a failed write prints a warning and goes on.
@@ -98,11 +103,13 @@ class SysIDRecord:
         self.folder = folder
         self.path = os.path.join(folder, SETTINGS_FILE)
         self._lock = threading.Lock()
-        self.data = {"record_version": RECORD_VERSION, "settings": {}, "runs": [], "excitations": []}
+        self.data = {"record_version": RECORD_VERSION, "settings": {}, "runs": [], "excitations": [],
+                     "decisions": {}, "events": []}
         try:
             old = read_record(folder)
             if old:
-                self.data.update({k: old.get(k, self.data[k]) for k in ("settings", "runs", "excitations")})
+                self.data.update({k: old.get(k, self.data[k])
+                                  for k in ("settings", "runs", "excitations", "decisions", "events")})
         except Exception as exc:
             print(f"WARNING: could not read {self.path} ({exc}); a new record is started")
         self.run_index = None
@@ -131,6 +138,17 @@ class SysIDRecord:
             self.data["excitations"].append(entry)
             if self.run_index is not None:
                 self.data["runs"][self.run_index]["pairs_measured"] += 1
+            self._write()
+
+    def set_decision(self, key, info):
+        with self._lock:
+            self.data.setdefault("decisions", {})[key] = {"time": now(), "run": self.run_index, **info}
+            self._write()
+
+    def add_event(self, kind, info=None):
+        with self._lock:
+            self.data.setdefault("events", []).append({"time": now(), "run": self.run_index, "kind": kind,
+                                                       **(info or {})})
             self._write()
 
     def end(self, status, reason=""):

@@ -12,8 +12,13 @@ actuators.txt (everything, used to resume), correctors.txt and quadrupole_movers
 
 Unlike SysID_QM_GUI.py, a mover excitation whose DATA file already exists is not
 measured again in later iterations, so a stopped run resumes like the corrector SysID.
+
+With "Use response bounds" (2026-12-09) each actuator is measured in attempts whose amplitude comes from a
+lower bound (S/N of the downstream BPMs) and upper bounds (BPM reading, hardware); see
+system_identification/amplitude_bounds.py and corrector-mover-bba-notes/sysid-requirements-review-1209.md.
 """
 
+import dataclasses
 import os
 import re
 import sys
@@ -24,9 +29,15 @@ from enum import Enum
 import numpy as np
 
 try:
-    from PyQt6.QtWidgets import QApplication, QDoubleSpinBox, QFileDialog, QLabel, QLineEdit, QMessageBox
+    from PyQt6.QtCore import pyqtSignal
+    from PyQt6.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
+                                 QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                                 QWidget)
 except ImportError:
-    from PyQt5.QtWidgets import QApplication, QDoubleSpinBox, QFileDialog, QLabel, QLineEdit, QMessageBox
+    from PyQt5.QtCore import pyqtSignal
+    from PyQt5.QtWidgets import (QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox,
+                                 QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                                 QWidget)
 
 from SysID_GUI import (
     MainWindow as CorrectorSysIDWindow,
@@ -37,6 +48,7 @@ from SysID_GUI import (
     update_amplitude,
 )
 from SysID_QM_GUI import QMWorker
+from system_identification import amplitude_bounds as ab
 from system_identification.run_record import (SysIDRecord, code_versions, excitation_entry, install_log,
                                               read_record, remove_log)
 
@@ -133,12 +145,19 @@ def usable_movers(interface):
     return names
 
 
+class BeamLost(Exception):
+    """Raised inside one attempt when a state (or the probe) has no beam; the attempt is taken again."""
+
+
 class CombinedWorker(QMWorker):
     """Run the corrector and quadrupole-mover excitations of one SysID in beamline order."""
 
+    bounds_report = pyqtSignal(object)  # one dict per judged +/- pair (response bounds only)
+    beam_lost = pyqtSignal(str)         # the run paused because there was no beam
+
     def __init__(self, *args, movers=(), mover_initial_um=(DEFAULT_MOVER_STEP_UM, DEFAULT_MOVER_STEP_UM),
                  mover_max_range_um=(DEFAULT_MOVER_RANGE_UM, DEFAULT_MOVER_RANGE_UM), corrector_unit="", bpm_unit="mm",
-                 record=None, **kwargs):
+                 record=None, bounds=None, noise_file="", sequence=None, reference_folder="", **kwargs):
         super().__init__(*args, **kwargs)
         self.record = record
         self._stop_requested = False
@@ -154,6 +173,32 @@ class CombinedWorker(QMWorker):
             if name in self.movers:
                 self.hkicks[index], self.vkicks[index] = (float(value) for value in mover_initial_um)
         self._apply_initial_amplitudes()  # again: the per-actuator file also overrides the mover defaults
+        # response bounds (None = the earlier automatic adjustment to the target orbit excursion)
+        self.bounds = bounds
+        self._live = {}
+        self.noise_file = noise_file or ""
+        self.noise = None
+        self.reference_folder = reference_folder or ""
+        self.reference = None  # ab.ReferenceResponse: first amplitudes from an earlier SysID
+        self._sequence = list(sequence) if sequence is not None else self._read_sequence()
+        self._baseline = None  # latest estimate of the orbit with nothing moved, {"x", "y"} in self.bpms order
+        self.outcomes = []     # (label, iteration, decision, reason, attempts, amplitude, n_ok, n_down)
+
+    def _read_sequence(self):
+        try:
+            return [str(name) for name in self.interface.get_sequence()]
+        except Exception:
+            return []
+
+    def set_live_bounds(self, snr_min=None, fraction_min=None):
+        """Called from the window while the run goes on; used from the next judged pair."""
+        if snr_min is not None:
+            self._live["snr_min"] = float(snr_min)
+        if fraction_min is not None:
+            self._live["fraction_min"] = float(fraction_min)
+
+    def _settings_now(self):
+        return dataclasses.replace(self.bounds, **self._live) if self._live else self.bounds
 
     # --- run, stop and the record --------------------------------------------------------
     def run(self):
@@ -179,7 +224,7 @@ class CombinedWorker(QMWorker):
         self._stop_requested = True
         super().stop()
 
-    def _record_pair(self, name, axis, iteration, half_kick, unit, plus, minus, planes, next_kick):
+    def _record_pair(self, name, axis, iteration, half_kick, unit, plus, minus, planes, next_kick, bounds=None):
         """Add the measured +/- pair to the record and flag an orbit change that is close to the BPM noise."""
         try:
             entry = excitation_entry(name, axis, iteration, half_kick, unit, plus, minus, self.bpms, planes,
@@ -187,8 +232,12 @@ class CombinedWorker(QMWorker):
         except Exception as exc:
             print(f"  WARNING: could not evaluate {name} for the record ({exc})")
             return
+        if bounds is not None:
+            entry["bounds"] = bounds
         if self.record is not None:
             self.record.add_excitation(entry)
+        if bounds is not None:
+            return  # the bounded measurement prints its own line (new S/N), not the older signal/noise
         snr = entry["best_snr"]["snr"]
         label = name if axis is None else f"{name}:{axis}"
         text = (f"  {label}: signal/noise {snr:.1f} at {entry['best_snr']['at_bpm']} ({entry['best_snr']['plane']}), "
@@ -291,6 +340,20 @@ class CombinedWorker(QMWorker):
         print(f"SysID correctors + movers: {len(correctors)} correctors [{self.corrector_unit}] "
               f"({', '.join(correctors) or 'none'}), {len(movers)} quadrupole movers [um] ({', '.join(movers) or 'none'}), "
               f"{self.Niter} iteration(s), {pending} excitation(s) to measure")
+        if self.bounds is not None:
+            s = self.bounds
+            print(f"Response bounds: S/N >= {s.snr_min:g} at {s.fraction_min:.0%} of the downstream BPMs; "
+                  f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
+                  f"|corrector| <= {s.corrector_limit:g} {self.corrector_unit}, |mover| <= {s.mover_limit_um:g} um; "
+                  f"{s.max_attempts} attempt(s), raise <= x{s.max_raise:g}")
+            self.noise = self._prepare_noise()
+            if self.noise is None:
+                self.running = False
+                return
+            if self._baseline is None and (self.bounds.probe_shots > 0 or self.reference_folder):
+                self._read_baseline()
+            if self.reference_folder:
+                self.reference = self._load_reference()
 
         for iteration in range(self.Niter):
             if not self._checkpoint():
@@ -298,11 +361,510 @@ class CombinedWorker(QMWorker):
             for index, name in enumerate(self.correctors):
                 if not self._checkpoint():
                     break
-                if name in self.movers:
+                if self.bounds is not None:
+                    for axis in (("x", "y") if name in self.movers else (None,)):
+                        if not self._checkpoint():
+                            break
+                        self._measure_bounded(index, name, iteration, axis)
+                elif name in self.movers:
                     self._measure_mover(index, name, iteration)
                 else:
                     self._measure_corrector(index, name, iteration)
+        if self.bounds is not None:
+            self._print_outcomes()
+            if self.running and self.bounds.noise_at_end:
+                self._measure_noise("end")
         self.running = False
+
+    # --- response bounds: noise, beam, probe ------------------------------------------------
+    def _prepare_noise(self):
+        """The sigma table of this run: the chosen file, else the newest one in the folder, else measured now."""
+        try:
+            if self.noise_file:
+                table = ab.NoiseTable.from_csv(self.noise_file, self.bpm_unit)
+                print(f"BPM noise from {self.noise_file}")
+            else:
+                existing = ab.newest_noise_table(self.output_dir)
+                if existing:
+                    table = ab.NoiseTable.from_csv(existing, self.bpm_unit)
+                    print(f"BPM noise from {existing} (measured by an earlier START on this folder)")
+                else:
+                    table = self._measure_noise("start")
+                    if table is None:
+                        return None
+        except Exception as exc:
+            print(f"Stopping SysID: no usable BPM noise table ({exc})")
+            self._abort_reason = f"no usable BPM noise table ({exc})"
+            return None
+        missing = [name for name in self.bpms if name not in table.sigma_x and name not in table.sigma_y]
+        print("  " + table.summary(self.bpms, self.bpm_unit))
+        if missing:
+            print(f"  no sigma for {', '.join(missing)}: these BPMs are left out of the S/N checks")
+        if self.record is not None:
+            self.record.add_event("noise", {"source": table.source, "taken_at": table.taken_at,
+                                            "missing": missing})
+        return table
+
+    def _measure_noise(self, when):
+        """Read noise_shots shots with nothing changed; keep the raw shots (NOISE_*.pkl) and the sigma table."""
+        shots = max(3, int(self.bounds.noise_shots))
+        while self.running:
+            print(f"Measuring the BPM noise ({when} of the run): {shots} shots with nothing changed...")
+            old = getattr(self.interface, "nsamples", 1)
+            try:
+                self.interface.nsamples = shots
+                state = self.interface.get_state()
+            finally:
+                self.interface.nsamples = old
+            x, y = ab.state_shots(state, self.bpms)
+            ok, reason = ab.beam_check(x, y, self.bounds)
+            if not ok:
+                self._pause_for_beam(f"noise measurement: {reason}")
+                continue
+            state_file, table_file = ab.noise_file_names(self.output_dir)
+            state.save(filename=state_file)
+            table = ab.NoiseTable.from_shots(self.bpms, x, y, source=state_file,
+                                             taken_at=datetime.now().isoformat(timespec="seconds"), settings=self.bounds)
+            ok, reason = ab.noise_check(table, self.bpms, self.bounds)
+            if not ok:
+                self._pause_for_beam(f"noise measurement: {reason}")
+                continue
+            excluded = [sum(v) for v in table.shots_excluded.values()]
+            if excluded and np.median(excluded) > 0.2 * 2 * len(x):
+                print(f"  WARNING: about {np.median(excluded) / 2:.0f} of {len(x)} shots per BPM were left out of the "
+                      f"noise (no beam, repeated or far off); check the beam")
+            table.to_csv(table_file, self.bpm_unit)
+            orbit = ab.state_orbit(state, self.bpms)
+            self._baseline = {"x": orbit["x"], "y": orbit["y"]}
+            print(f"  noise saved: {os.path.basename(state_file)} (shots), {os.path.basename(table_file)} (sigma)")
+            if self.record is not None:
+                self.record.add_event("noise measured", {"when": when, "shots": shots, "state": state_file,
+                                                         "table": table_file})
+            return table
+        return None
+
+    def _load_reference(self):
+        """Response of an earlier SysID folder, for the first amplitude of each actuator (None if not usable)."""
+        movers = [name for name in self.correctors if name in self.movers]
+        try:
+            reference = ab.ReferenceResponse.from_folder(self.reference_folder, self.bpms, self.correctors, movers,
+                                                         load_state=lambda path: self.state_class(filename=path))
+        except Exception as exc:
+            print(f"WARNING: first amplitudes not taken from {self.reference_folder} ({exc}); the initial values are used")
+            return None
+        if reference.unit and self.corrector_unit and reference.unit != self.corrector_unit:
+            print(f"  reference corrector unit {reference.unit!r} differs from {self.corrector_unit!r}: "
+                  f"only its movers are used")
+            reference.gains = {k: v for k, v in reference.gains.items() if ":" in k}
+        found = sorted(reference.gains)
+        missing = [label for name in self.correctors
+                   for label in ((f"{name}:x", f"{name}:y") if name in self.movers else (str(name),))
+                   if label not in reference.gains]
+        print(f"First amplitudes from the response in {self.reference_folder}: {len(found)} actuator(s) found"
+              + (f"; not there (initial values used): {', '.join(missing)}" if missing else ""))
+        if self.record is not None:
+            self.record.add_event("reference", {"folder": self.reference_folder, "found": found, "missing": missing})
+        return reference if found else None
+
+    def _read_baseline(self):
+        """Orbit with nothing moved, the reference of the probe: before the first actuator and after each RESUME
+        from a beam stop (the orbit may have changed). Kept as it was if these shots have no beam."""
+        old = getattr(self.interface, "nsamples", 1)
+        try:
+            self.interface.nsamples = max(3, int(self.bounds.probe_shots))
+            state = self.interface.get_state()
+        finally:
+            self.interface.nsamples = old
+        x, y = ab.state_shots(state, self.bpms)
+        sigma = (self.noise.sigma(self.bpms, "x"), self.noise.sigma(self.bpms, "y")) if self.noise is not None else (None, None)
+        ok, reason = ab.beam_check(x, y, self.bounds, *sigma)
+        if not ok:
+            print(f"  orbit before not read again ({reason}); the earlier one is kept")
+            return False
+        orbit = ab.state_orbit(state, self.bpms)
+        self._baseline = {"x": orbit["x"], "y": orbit["y"]}
+        return True
+
+    def _pause_for_beam(self, reason):
+        """No beam: tell the window, then wait for RESUME (or STOP). The caller has put the actuator back."""
+        text = (f"NO BEAM: {reason}. Nothing was saved for this state and the actuator is back at its value. "
+                f"Press RESUME when the beam is back (or STOP, then START later on the same folder).")
+        print(text)
+        if self.record is not None:
+            self.record.add_event("no beam", {"reason": reason})
+        self.beam_lost.emit(reason)
+        self.paused = True
+        self._await_user()
+
+    def _probe(self, amplitude, upstream=None):
+        """A few fresh shots right after the setting; (beam ok, reason, reading ok, safe amplitude)."""
+        s = self.bounds
+        old = getattr(self.interface, "nsamples", 1)
+        try:
+            self.interface.nsamples = max(1, int(s.probe_shots))
+            bpms = self.interface.get_bpms(list(self.bpms))
+        finally:
+            self.interface.nsamples = old
+        order = {str(name): i for i, name in enumerate(bpms["names"])}
+        x_raw = np.atleast_2d(np.asarray(bpms["x"], float))
+        y_raw = np.atleast_2d(np.asarray(bpms["y"], float))
+        columns = [order.get(n) for n in self.bpms]
+        x_all = np.array([[row[c] if c is not None else np.nan for c in columns] for row in x_raw])
+        y_all = np.array([[row[c] if c is not None else np.nan for c in columns] for row in y_raw])
+        x, y = x_all[-1], y_all[-1]
+        base = self._baseline or {}
+        beam_ok, reason = ab.probe_beam_check(x_all, y_all, self.noise.sigma(self.bpms, "x"), self.noise.sigma(self.bpms, "y"),
+                                              base.get("x"), base.get("y"), upstream, s)
+        if not beam_ok:
+            return False, reason, True, amplitude
+        if self._baseline is None:
+            return True, "", True, amplitude
+        ok, reason, safe = ab.probe_check(self.bpms, x, y, self._baseline["x"], self._baseline["y"], amplitude, s)
+        return True, reason, ok, safe
+
+    # --- response bounds: one actuator (a corrector, or one plane of a mover) -------------------
+    def _decision_key(self, label, iteration):
+        return f"{label}#{iteration}"
+
+    def _earlier_decision(self, label, iteration):
+        if self.record is None:
+            return None
+        return (self.record.data.get("decisions") or {}).get(self._decision_key(label, iteration))
+
+    def _set_decision(self, label, iteration, info):
+        if self.record is not None:
+            self.record.set_decision(self._decision_key(label, iteration), info)
+
+    def _actuator_controls(self, index, name, axis):
+        """What to move: (before, amplitude, hardware room, planes, unit, apply(value), restore())."""
+        interface = self.interface
+        s = self.bounds
+        if axis is not None:
+            state0 = self._quadrupole_state(interface, name)
+            if state0 is None:
+                return None
+            x0, y0, roll0 = state0
+            before = x0 if axis == "x" else y0
+            cap = self.mover_max_x if axis == "x" else self.mover_max_y
+            room = ab.hardware_room(before, s.mover_limit_um, cap)
+            amplitude = float(self.hkicks[index] if axis == "x" else self.vkicks[index])
+
+            def apply(value):
+                reading = self._mover_readback(name, axis)
+                if axis == "x":
+                    interface.apply_qmag_xyroll(name, value, y0, roll0)
+                else:
+                    interface.apply_qmag_xyroll(name, x0, value, roll0)
+                self._report_move(name, axis, reading, self._mover_readback(name, axis), value)
+                return True
+
+            def restore():
+                interface.apply_qmag_xyroll(name, x0, y0, roll0)
+                return True
+
+            return before, amplitude, room, (axis,), "um", apply, restore
+        if name in self.hcorrs:
+            plane, amplitude, cap = "x", float(self.hkicks[index]), float(self.max_curr_h)
+        elif name in self.vcorrs:
+            plane, amplitude, cap = "y", float(self.vkicks[index]), float(self.max_curr_v)
+        else:
+            print(f"Corrector {name} not in h/v correctors")
+            return None
+        before = float(np.asarray(interface.get_correctors(name)["bdes"], dtype=float).ravel()[0]) + 0.0
+        room = ab.hardware_room(before, s.corrector_limit)
+        if cap > 0:  # Max strength of the window: the setting is clamped there, so keep both sides inside it
+            room = min(room, cap - abs(before))
+
+        def apply(value):
+            return interface.set_correctors(name, value) is not False
+
+        def restore():
+            return interface.set_correctors(name, before) is not False
+
+        return before, amplitude, room, (plane,), self.corrector_unit, apply, restore
+
+    def _measure_bounded(self, index, name, iteration, axis):
+        """Attempts at one actuator: probe, + and -, judge (amplitude_bounds.evaluate_pair), accept / retake / skip."""
+        label = f"{name}:{axis}" if axis else str(name)
+        earlier = self._earlier_decision(label, iteration)
+        files = {sign: self._file(name, axis, sign, iteration) for sign in "+-"}
+        complete = all(os.path.isfile(path) for path in files.values())
+        if earlier and earlier.get("final") and str(earlier.get("decision", "")).startswith("skipped") \
+                and not complete and not self.bounds.retry_skipped:
+            print(f"{label}: skipped in an earlier run ({earlier.get('reason')}); not measured again "
+                  f"(tick 'Retry actuators skipped earlier' to measure it)")
+            self._finish_actuator(label, iteration, earlier, measured_now=False)
+            return
+        if earlier and earlier.get("final") and earlier.get("decision") == ab.ACCEPT and complete:
+            # kept as it was judged then (amplitude, attempts, lower bound of that run); not judged again
+            print(f"{label}: accepted in an earlier run ({earlier.get('reason', '')}); the pair in the folder is kept")
+            if earlier.get("amplitude"):
+                self._set_amplitude(index, axis, name, float(earlier["amplitude"]))
+            self._finish_actuator(label, iteration, earlier, measured_now=False)
+            return
+        controls = self._actuator_controls(index, name, axis)
+        if controls is None:
+            return
+        before, amplitude, room, planes, unit, apply, restore = controls
+        attempt = 0
+        if complete and not earlier:
+            # a pair with no decision (taken before the bounds were used, or the program ended before judging it):
+            # judge it with the amplitude it was taken with, as the record has it
+            recorded = self._recorded_amplitude(name, axis, iteration)
+            if recorded:
+                amplitude = recorded
+        upstream, downstream, own = ab.bpm_sides(name, self.bpms, self._sequence, mover=axis is not None)
+        sigma_x, sigma_y = self.noise.sigma(self.bpms, "x"), self.noise.sigma(self.bpms, "y")
+        if (self.reference is not None and not earlier and not any(os.path.isfile(f) for f in files.values())
+                and (self.initial_amplitudes_used.get(label) or {}).get("from") != "file"):
+            amplitude = self._reference_amplitude(label, amplitude, room, planes, unit, downstream, sigma_x, sigma_y)
+        if earlier and not earlier.get("final"):
+            attempt = int(earlier.get("attempts", 0))
+            amplitude = float(earlier.get("next_amplitude") or amplitude)
+            print(f"{label}: continuing after attempt {attempt}, amplitude {amplitude:.5g} {unit}")
+        elif earlier and earlier.get("decision") == ab.SKIP_ATTEMPTS and earlier.get("next_amplitude"):
+            # retried on purpose: go on from where the attempts ran out, not from the initial amplitude again
+            amplitude = float(earlier["next_amplitude"])
+            print(f"{label}: retried after '{ab.SKIP_ATTEMPTS}'; new attempts from {amplitude:.5g} {unit}")
+        if room <= 0:
+            info = {"decision": ab.SKIP_HARDWARE, "reason": f"setting {before:+.5g} {unit} is already at the limit",
+                    "attempts": attempt, "amplitude": amplitude, "final": True}
+            print(f"{label}: {info['decision']} ({info['reason']})")
+            self._set_decision(label, iteration, info)
+            self._finish_actuator(label, iteration, info, measured_now=False)
+            return
+        if amplitude > room:
+            print(f"{label}: amplitude {amplitude:.5g} -> {room:.5g} {unit} so that both sides stay inside the hardware limit")
+            amplitude = room
+        if not np.any(upstream) and not np.any(downstream & ~own):
+            print(f"  WARNING: {name} was not found in the sequence; every BPM counts as downstream")
+        result = None
+
+        while self.running:
+            settings = self._settings_now()
+            if attempt >= settings.max_attempts:
+                last = result or {}
+                info = {"decision": ab.SKIP_ATTEMPTS,
+                        "reason": f"{attempt} attempt(s); last: {last.get('decision', '-')} ({last.get('reason', '')})",
+                        "attempts": attempt, "amplitude": float(last.get("amplitude", amplitude)),
+                        "next_amplitude": amplitude, "n_ok": last.get("n_ok"), "n_downstream": last.get("n_downstream"),
+                        "final": True}
+                print(f"{label}: {info['decision']} - {info['reason']}")
+                self._set_decision(label, iteration, info)
+                self._finish_actuator(label, iteration, info, measured_now=True)
+                return
+            self._drop_old_half_pair(files, label, settings)
+            states, measured, moved, probe_problem = {}, False, False, None
+            try:
+                for sign in "+-":
+                    if os.path.isfile(files[sign]):
+                        states[sign] = self.state_class(filename=files[sign])
+                        continue
+                    if not self._checkpoint():
+                        break
+                    target = before + (amplitude if sign == "+" else -amplitude)
+                    print(f"{label} try {attempt + 1}/{settings.max_attempts} '{sign}': {before:+.5g} -> {target:+.5g} {unit} "
+                          f"(step {target - before:+.5g} {unit})")
+                    moved = True
+                    if not apply(target):
+                        raise RuntimeError(f"{label}: '{sign}' readback failed after retries")
+                    if settings.probe_shots > 0:
+                        beam_ok, reason, reading_ok, safe = self._probe(amplitude, upstream)
+                        if not beam_ok:
+                            raise BeamLost(reason)
+                        if not reading_ok:
+                            probe_problem = (reason, safe)
+                            break
+                    state = self.interface.get_state()
+                    ok, reason = ab.beam_check(*ab.state_shots(state, self.bpms), settings, sigma_x, sigma_y)
+                    if not ok:
+                        raise BeamLost(f"'{sign}' state: {reason}")
+                    state.save(filename=files[sign])
+                    states[sign] = state
+                    measured = True
+            except BeamLost as lost:
+                self._restore_after(label, moved, restore)
+                moved = False
+                ab.move_pair_out(self.output_dir, files.values(), "no beam", f"try{attempt + 1}")
+                self._pause_for_beam(f"{label}: {lost}")
+                if self.running:
+                    self._read_baseline()  # the orbit with nothing moved after the beam came back
+                continue  # the same attempt again, from '+'
+            except RuntimeError as exc:
+                self._restore_after(label, moved, restore)
+                moved = False
+                ab.move_pair_out(self.output_dir, files.values(), "readback failed", f"try{attempt + 1}")
+                info = {"decision": "skipped: setting not confirmed", "reason": str(exc), "attempts": attempt + 1,
+                        "amplitude": amplitude, "final": True}
+                print(f"Skipping {exc}")
+                self._set_decision(label, iteration, info)
+                self._finish_actuator(label, iteration, info, measured_now=True)
+                return
+            finally:
+                restored = self._restore_after(label, moved, restore)
+            if not restored or not self.running or (len(states) < 2 and probe_problem is None):
+                return  # stopped (a half pair left in the folder is handled when the run is resumed)
+
+            attempt += 1
+            if probe_problem is not None:
+                reason, safe = probe_problem
+                ab.move_pair_out(self.output_dir, files.values(), "reading limit", f"try{attempt}")
+                amplitude = min(safe, room)
+                print(f"  {label}: {ab.RETRY_LIMIT} - {reason}; moved back, next amplitude {amplitude:.5g} {unit}")
+                if self.record is not None:
+                    self.record.add_event("probe over the limit", {"actuator": label, "iteration": iteration,
+                                                                   "attempt": attempt, "reason": reason,
+                                                                   "next_amplitude": amplitude})
+                self._set_decision(label, iteration, {"decision": ab.RETRY_LIMIT, "reason": reason, "attempts": attempt,
+                                                      "next_amplitude": amplitude, "final": False})
+                continue
+
+            plus, minus = ab.state_orbit(states["+"], self.bpms), ab.state_orbit(states["-"], self.bpms)
+            shots = {"+": ab.state_shots(states["+"], self.bpms), "-": ab.state_shots(states["-"], self.bpms)}
+            result = ab.evaluate_pair(names=self.bpms, plus=plus, minus=minus, sigma_x=sigma_x, sigma_y=sigma_y,
+                                      upstream=upstream, downstream=downstream, own=own, planes=planes,
+                                      amplitude=amplitude, hw_room=room, settings=settings, shots=shots)
+            if result["decision"] not in (ab.RETRY_JUMP, ab.RETRY_BEAM):
+                # orbit with nothing moved for the next probe; never from a pair with a jump or without beam
+                self._baseline = {p: (np.asarray(plus[p]) + np.asarray(minus[p])) / 2.0 for p in "xy"}
+            view = ab.record_view(result)
+            view.update(attempt=attempt, unit=unit, measured_now=measured)
+            self._report_bounds(label, attempt, settings, result, unit)
+            if measured:
+                self._record_pair(name, axis, iteration, amplitude, unit, states["+"], states["-"], planes,
+                                  result["next_amplitude"], bounds=view)
+            if result.get("first_shot_lag"):
+                print(f"  {label}: the first shot of a state is far from the others (the orbit before the change?)")
+
+            if result["accepted"]:
+                info = {"decision": ab.ACCEPT, "reason": result["reason"], "attempts": attempt, "amplitude": amplitude,
+                        "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"), "final": True}
+                self._set_amplitude(index, axis, name, amplitude)
+                self._set_decision(label, iteration, info)
+                self._finish_actuator(label, iteration, info, measured_now=measured)
+                return
+            ab.move_pair_out(self.output_dir, files.values(), result["decision"], f"try{attempt}")
+            if result["skipped"]:
+                info = {"decision": result["decision"], "reason": result["reason"], "attempts": attempt,
+                        "amplitude": amplitude, "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"),
+                        "limiting_bpm": result.get("limiting_bpm"), "final": True}
+                self._set_decision(label, iteration, info)
+                self._finish_actuator(label, iteration, info, measured_now=measured)
+                return
+            amplitude = float(min(result["next_amplitude"], room))
+            self._set_amplitude(index, axis, name, amplitude)
+            self._set_decision(label, iteration, {"decision": result["decision"], "reason": result["reason"],
+                                                  "attempts": attempt, "next_amplitude": amplitude, "final": False})
+
+    def _reference_amplitude(self, label, amplitude, room, planes, unit, downstream, sigma_x, sigma_y):
+        """First amplitude from the reference response for the lower bound (snr_min x raise_safety), inside the
+        reading limit (today's orbit), the hardware room and start_max_factor x the reference amplitude."""
+        gain = self.reference.get(label)
+        if gain is None or self._baseline is None:
+            return amplitude
+        s = self._settings_now()
+        result = ab.start_amplitude(gain, sigma_x=sigma_x, sigma_y=sigma_y, base_x=self._baseline["x"],
+                                    base_y=self._baseline["y"], downstream=downstream, planes=planes, hw_room=room,
+                                    settings=s)
+        if result["amplitude"] is None:
+            print(f"{label}: first amplitude {amplitude:.5g} {unit} (initial value; reference: {result.get('reason')})")
+            return amplitude
+        i, p = result["limiting"] or (None, None)
+        where = f" at {self.bpms[i]}:{p}" if i is not None else ""
+        print(f"{label}: first amplitude {result['amplitude']:.5g} {unit} from the reference "
+              f"(+/-{result['reference_amplitude']:.4g} there): lower bound needs about {result['a_low']:.4g}, "
+              f"reading limit allows {result['a_up']:.4g}{where}, hardware {result['a_hw']:.4g}; set by {result['capped_by']}"
+              + ("" if result.get("reachable", True) else "  (predicted not to reach the lower bound inside the limits)")
+              + ("  (the reference response is inside its noise: this is the amplitude needed at least)"
+                 if result.get("at_least") else ""))
+        return float(result["amplitude"])
+
+    def _recorded_amplitude(self, name, axis, iteration):
+        """Half kick of the latest recorded pair of this actuator (plane) and iteration, or None."""
+        if self.record is None:
+            return None
+        for entry in reversed(self.record.data.get("excitations") or []):
+            if entry.get("actuator") == name and entry.get("axis") == axis and entry.get("iteration") == iteration:
+                return float(entry["half_kick"]) if entry.get("half_kick") else None
+        return None
+
+    def _restore_after(self, label, moved, restore):
+        """Put the actuator back; a corrector that does not go back stops the run (as before)."""
+        if not moved:
+            return True
+        try:
+            ok = restore()
+        except Exception as exc:
+            print(f"WARNING: failed to restore {label} ({exc})")
+            ok = False
+        if ok is False and ":" not in label:
+            print(f"Stopping SysID: {label} did not return to its initial value")
+            self._abort_reason = f"{label} did not return to its initial value"
+            self.running = False
+            return False
+        return True
+
+    def _drop_old_half_pair(self, files, label, settings):
+        """A half pair (only + or only -) older than pair_max_gap_s is moved out: both halves are taken again."""
+        present = [path for path in files.values() if os.path.isfile(path)]
+        if len(present) != 1:
+            return
+        age = time.time() - os.path.getmtime(present[0])
+        if age > settings.pair_max_gap_s:
+            moved = ab.move_pair_out(self.output_dir, present, "old half pair", "half")
+            print(f"  {label}: half pair from {age:.0f} s ago moved to {ab.REJECTED_FOLDER}/; both sides are taken again")
+            if self.record is not None:
+                self.record.add_event("old half pair", {"actuator": label, "age_s": round(age), "moved": moved})
+
+    def _set_amplitude(self, index, axis, name, amplitude):
+        if axis == "x" or (axis is None and name in self.hcorrs):
+            self.hkicks[index] = amplitude
+        else:
+            self.vkicks[index] = amplitude
+        self._save_kicks(self.hkicks, self.vkicks)
+
+    def _report_bounds(self, label, attempt, settings, result, unit):
+        """One line per judged pair in the log, and the monitor plot in the window."""
+        frac = result.get("fraction")
+        up = result.get("upstream_median_snr")
+        top = result.get("max_reading") or {}
+        print(f"  {label} try {attempt}: {result['decision']} - {result['reason']} | downstream "
+              f"{result.get('n_ok')}/{result.get('n_downstream')} at S/N >= {settings.snr_min:g}"
+              + (f" ({frac:.0%})" if frac is not None else "")
+              + (f", median S/N {result['median_snr']:.2f}" if result.get("median_snr") is not None else "")
+              + (f" | upstream median S/N {up:.2f} ({result.get('upstream_bpms')} values)" if up is not None else "")
+              + f" | max reading {top.get('value', 0):.3g} {self.bpm_unit} at {top.get('at')}"
+              + (f" | amplitude cap {result['a_cap']:.4g} {unit} ({result.get('cap_by')}"
+                 + (f", {result['limiting_bpm']}" if result.get("limiting_bpm") else "") + ")"
+                 if result.get("a_cap") is not None and np.isfinite(result["a_cap"]) else ""))
+        info = {key: result.get(key) for key in ("decision", "reason", "names", "d_o", "reading", "upstream", "own",
+                                                  "planes", "n_ok", "n_downstream", "median_snr",
+                                                  "upstream_median_snr", "max_reading", "limiting_bpm", "a_cap")}
+        info.update(label=label, attempt=attempt, max_attempts=settings.max_attempts, amplitude=result["amplitude"],
+                    unit=unit, snr_min=settings.snr_min, fraction_min=settings.fraction_min,
+                    reading_limit=settings.reading_limit, sigma_x=self.noise.sigma(self.bpms, "x"),
+                    sigma_y=self.noise.sigma(self.bpms, "y"), bpm_unit=self.bpm_unit)
+        self.bounds_report.emit(info)
+
+    def _finish_actuator(self, label, iteration, info, measured_now):
+        self.outcomes.append((label, iteration, info.get("decision"), info.get("reason", ""), info.get("attempts", 0),
+                              info.get("amplitude"), info.get("n_ok"), info.get("n_downstream")))
+        self.progress_value += 1
+        self.progress.emit(int(min(self.progress_value / max(self._total_steps, 1), 1.0) * 100))
+        if measured_now:
+            self._pause_after_measurement(0.2)
+
+    def _print_outcomes(self):
+        if not self.outcomes:
+            return
+        print("Response bounds summary (one line per actuator):")
+        for label, iteration, decision, reason, attempts, amplitude, n_ok, n_down in self.outcomes:
+            counts = f"{n_ok}/{n_down}" if n_down else "-"
+            amp = f"{amplitude:.5g}" if isinstance(amplitude, (int, float)) else "-"
+            print(f"  {label:<12} it {iteration}  {decision:<38} tries {attempts}  amplitude {amp:<10} "
+                  f"downstream ok {counts:<7} {reason}")
+        accepted = sum(1 for o in self.outcomes if o[2] == ab.ACCEPT)
+        print(f"  {accepted} of {len(self.outcomes)} accepted; rejected pairs are in {ab.REJECTED_FOLDER}/ (not used for R)")
 
     # --- correctors (same procedure as SysID_GUI.Worker) --------------------------------
     def _measure_corrector(self, index, corrector, iteration):
@@ -446,8 +1008,14 @@ class MainWindow(CorrectorSysIDWindow):
     def __init__(self, interface, dir_name):
         self.mover_names = usable_movers(interface)
         self._mover_settings = None
+        self._bounds_settings = None
+        self._noise_file = ""
+        self._reference_folder = ""
+        self._last_bounds_info = None
         super().__init__(interface, dir_name)
         self._add_mover_controls()
+        self._add_bounds_controls()
+        self._make_options_scrollable()
         self.setWindowTitle(f"{self._window_title_prefix()} - {self.interface.get_name()} [Idle]")
         self.save_correctors_button.setText("Save actuators")
         self.load_correctors_button.setText("Load actuators")
@@ -464,10 +1032,13 @@ class MainWindow(CorrectorSysIDWindow):
         initial_x, initial_y, range_x, range_y = self._mover_settings
         worker = CombinedWorker(*args, movers=self.mover_names, mover_initial_um=(initial_x, initial_y),
                                 mover_max_range_um=(range_x, range_y), corrector_unit=self.corrs_unit,
-                                bpm_unit=self.bpm_unit, record=None, **kwargs)
+                                bpm_unit=self.bpm_unit, record=None, bounds=self._bounds_settings,
+                                noise_file=self._noise_file, reference_folder=self._reference_folder, **kwargs)
         # The record is begun once the worker knows the initial amplitude of every actuator.
         worker.record = self._begin_record(correctors=list(args[2]), bpms=list(args[3]), niter=args[10], folder=args[11],
                                            initial_amplitudes=worker.initial_amplitudes_used)
+        worker.bounds_report.connect(self._on_bounds_report)
+        worker.beam_lost.connect(self._on_beam_lost)
         return worker
 
     # --- the record of each run (sysid_settings.json, sysid_log.txt) ---------------------
@@ -513,6 +1084,9 @@ class MainWindow(CorrectorSysIDWindow):
             "bpm_samples": int(getattr(self.interface, "nsamples", 1) or 1),
             "mover_tolerance_um": MOVER_TOLERANCE_UM,
             "low_snr_flag": LOW_SNR,
+            "response_bounds": self._bounds_settings.as_record() if self._bounds_settings is not None else None,
+            "noise_table_file": self._noise_file or None,
+            "reference_folder": self._reference_folder or None,
             "code": code_versions(),
         }
 
@@ -591,6 +1165,9 @@ class MainWindow(CorrectorSysIDWindow):
         if s.get("bpm_samples") and hasattr(self, "nsamples_input"):
             self.nsamples_input.setText(str(int(s["bpm_samples"])))
             restored.append("bpm_samples")
+        if "response_bounds" in s:
+            self._restore_bounds_controls(s.get("response_bounds"), s.get("noise_table_file"), s.get("reference_folder"))
+            restored.append("response_bounds")
         if s.get("interface") and s["interface"] != self.interface.get_name():
             missing.append(f"recorded on {s['interface']}, this window uses {self.interface.get_name()}")
         runs = record.get("runs") or []
@@ -601,7 +1178,18 @@ class MainWindow(CorrectorSysIDWindow):
             lines.append(f"Last run: started {last.get('started_at')}, ended {last.get('ended_at', 'never (program did not finish)')}, "
                          f"{last.get('status')}, {last.get('pairs_measured', 0)} pair(s) measured"
                          + (f" - {last['reason']}" if last.get("reason") else ""))
-        weak = [e for e in record.get("excitations", []) if (e.get("best_snr") or {}).get("snr", 99) < LOW_SNR]
+        decisions = record.get("decisions") or {}
+        if decisions:
+            final = [d for d in decisions.values() if d.get("final")]
+            accepted = sum(1 for d in final if d.get("decision") == ab.ACCEPT)
+            skipped = [key.split("#")[0] for key, d in decisions.items()
+                       if d.get("final") and str(d.get("decision", "")).startswith("skipped")]
+            open_ = [key.split("#")[0] for key, d in decisions.items() if not d.get("final")]
+            lines.append(f"Response bounds: {accepted} accepted, {len(skipped)} skipped"
+                         + (f" ({', '.join(skipped[:12])}{' ...' if len(skipped) > 12 else ''})" if skipped else "")
+                         + (f", unfinished: {', '.join(open_)}" if open_ else ""))
+        weak = [e for e in record.get("excitations", [])
+                if "bounds" not in e and (e.get("best_snr") or {}).get("snr", 99) < LOW_SNR]
         if weak:
             lines.append(f"Excitations with signal/noise below {LOW_SNR:g}: "
                          + ", ".join(f"{e['actuator']}{':' + e['axis'] if e.get('axis') else ''}" for e in weak[:15])
@@ -671,7 +1259,359 @@ class MainWindow(CorrectorSysIDWindow):
         if selected & set(self.mover_names) and not hasattr(self.interface, "apply_qmag_xyroll"):
             QMessageBox.critical(self, "Movers not available", "This interface does not expose quadrupole-mover controls.")
             return False
+        return self._read_bounds_settings()
+
+    # --- response bounds: controls ------------------------------------------------------
+    def _add_bounds_controls(self):
+        box = QGroupBox("Response bounds: amplitude from the S/N lower bound and the reading / hardware limits")
+        grid = QGridLayout(box)
+        grid.setContentsMargins(6, 6, 6, 6)
+
+        def spin(value, low, high, step, decimals=2, tip=""):
+            widget = QDoubleSpinBox()
+            widget.setDecimals(decimals)
+            widget.setRange(low, high)
+            widget.setSingleStep(step)
+            widget.setValue(value)
+            widget.setToolTip(tip)
+            return widget
+
+        def ispin(value, low, high, tip=""):
+            widget = QSpinBox()
+            widget.setRange(low, high)
+            widget.setValue(value)
+            widget.setToolTip(tip)
+            return widget
+
+        d = ab.BoundsSettings()
+        corrector_limit = d.corrector_limit if str(self.corrs_unit).strip() == "A" else 0.0
+        self.bounds_checkbox = QCheckBox("Use response bounds")
+        self.bounds_checkbox.setChecked(True)
+        self.bounds_checkbox.setToolTip("Off: the earlier automatic adjustment to the target orbit excursion.\n"
+                                        "On: each actuator is taken in attempts, judged by the S/N of the downstream "
+                                        "BPMs and the limits (corrector-mover-bba-notes/sysid-requirements-review-1209.md).")
+        self.snr_min_spinbox = spin(d.snr_min, 0.1, 1000.0, 0.5, 2,
+                                    "Lower bound S/N = |dO| / sigma per BPM. Can be changed while running: used from the next pair.")
+        self.fraction_spinbox = spin(100 * d.fraction_min, 1.0, 100.0, 10.0, 0,
+                                     "Share of the downstream BPMs (plane the actuator moves) that must reach the lower bound. "
+                                     "Can be changed while running.")
+        self.reading_limit_spinbox = spin(d.reading_limit, 0.01, 1000.0, 0.1, 3,
+                                          f"Upper bound of |reading| at any selected BPM while an actuator is moved [{self.bpm_unit}].")
+        self.margin_spinbox = spin(d.margin, 0.1, 1.0, 0.05, 2, "Share of the room to the reading limit used for the amplitude.")
+        self.corrector_limit_spinbox = spin(corrector_limit, 0.0, 1e6, 0.5, 3,
+                                            f"|corrector setting| limit [{self.corrs_unit}]; both sides of +/- stay inside. 0 = none.")
+        self.mover_limit_spinbox = spin(d.mover_limit_um, 0.0, 1e6, 50.0, 1,
+                                        "|mover position| limit [um]; both sides of +/- stay inside. 0 = none.")
+        self.max_attempts_spinbox = ispin(d.max_attempts, 1, 20, "Pairs per actuator, accepted or not.")
+        self.max_raise_spinbox = spin(d.max_raise, 1.1, 100.0, 0.5, 1, "Largest factor from one attempt to the next.")
+        self.probe_shots_spinbox = ispin(d.probe_shots, 0, 20,
+                                         "Shots read right after each setting; the last one is checked against the reading "
+                                         "limit before recording (0 = no probe).")
+        self.noise_file_input = QLineEdit()
+        self.noise_file_input.setPlaceholderText("sigma table CSV (bpm-noise format); empty = measure at START")
+        self.noise_file_button = QPushButton("Browse...")
+        self.noise_file_button.clicked.connect(self._pick_noise_file)
+        self.noise_shots_spinbox = ispin(d.noise_shots, 3, 100000,
+                                         "Shots of the noise measurement at START (1800 = 10 min at 3.12 Hz).")
+        self.noise_end_checkbox = QCheckBox("again at the end")
+        self.jump_upstream_spinbox = spin(d.jump_upstream_median, 0.05, 100.0, 0.1, 2,
+                                          "Jump if the median S/N of the upstream BPMs is above this (noise only: about 0.16).")
+        self.jump_sigma_spinbox = spin(d.jump_shot_sigma, 1.0, 1000.0, 1.0, 1,
+                                       "A shot is a jump when it is this many sigma from its state median at many BPMs.")
+        self.beam_fraction_spinbox = spin(100 * d.beam_min_fraction, 1.0, 100.0, 10.0, 0,
+                                          "A shot has beam when this share of the BPMs read (finite, not 0) [%].")
+        self.retry_skipped_checkbox = QCheckBox("Retry actuators skipped earlier")
+        self.beam_scatter_spinbox = spin(d.beam_scatter_max, 1.0, 1000.0, 1.0, 1,
+                                         "No beam when the readings jump around from shot to shot: median over the BPMs of "
+                                         "|shot k+1 - shot k| / (sqrt2 sigma) above this (noise only: about 0.7).")
+        self.noise_max_spinbox = spin(d.noise_max, 0.001, 1000.0, 0.05, 3,
+                                      f"Noise measured at START is not used (pause) when the median sigma is above this "
+                                      f"[{self.bpm_unit}]: no beam or unstable beam.")
+        self.reference_folder_input = QLineEdit()
+        self.reference_folder_input.setPlaceholderText(
+            "earlier SysID folder: first amplitude of each actuator from its response, today's noise and orbit "
+            "(empty = initial values)")
+        self.reference_folder_button = QPushButton("Browse...")
+        self.reference_folder_button.clicked.connect(self._pick_reference_folder)
+
+        noise_box = QWidget()
+        noise_layout = QHBoxLayout(noise_box)
+        noise_layout.setContentsMargins(0, 0, 0, 0)
+        for widget in (self.noise_file_input, self.noise_file_button, QLabel("shots at START:"), self.noise_shots_spinbox,
+                       QLabel(f"median sigma <= [{self.bpm_unit}]"), self.noise_max_spinbox, self.noise_end_checkbox):
+            noise_layout.addWidget(widget, 1 if widget is self.noise_file_input else 0)
+        reference_box = QWidget()
+        reference_layout = QHBoxLayout(reference_box)
+        reference_layout.setContentsMargins(0, 0, 0, 0)
+        reference_layout.addWidget(self.reference_folder_input, 1)
+        reference_layout.addWidget(self.reference_folder_button)
+
+        rows = (
+            (self.bounds_checkbox, None, "S/N lower bound (live)", self.snr_min_spinbox,
+             "Fraction of downstream [%] (live)", self.fraction_spinbox),
+            (QLabel(f"BPM reading limit [{self.bpm_unit}]"), self.reading_limit_spinbox, "Margin", self.margin_spinbox,
+             "Max attempts", self.max_attempts_spinbox),
+            (QLabel(f"Corrector |setting| limit [{self.corrs_unit}]"), self.corrector_limit_spinbox,
+             "Mover |position| limit [um]", self.mover_limit_spinbox, "Max raise (x)", self.max_raise_spinbox),
+            (QLabel("Jump: upstream median S/N >"), self.jump_upstream_spinbox, "Jump: shot off by [sigma]",
+             self.jump_sigma_spinbox, "Beam: BPMs reading [%]", self.beam_fraction_spinbox),
+        )
+        for r, row in enumerate(rows):
+            col = 0
+            for item in row:
+                if item is None:
+                    col += 1
+                    continue
+                grid.addWidget(QLabel(item) if isinstance(item, str) else item, r, col)
+                col += 1
+        grid.addWidget(QLabel("Noise sigma"), len(rows), 0)
+        grid.addWidget(noise_box, len(rows), 1, 1, 5)
+        grid.addWidget(QLabel("Probe shots"), len(rows) + 1, 0)
+        grid.addWidget(self.probe_shots_spinbox, len(rows) + 1, 1)
+        grid.addWidget(QLabel("No beam: shot-to-shot >"), len(rows) + 1, 2)
+        grid.addWidget(self.beam_scatter_spinbox, len(rows) + 1, 3)
+        grid.addWidget(self.retry_skipped_checkbox, len(rows) + 1, 4, 1, 2)
+        grid.addWidget(QLabel("First amplitudes from"), len(rows) + 2, 0)
+        grid.addWidget(reference_box, len(rows) + 2, 1, 1, 4)
+        self.plot_window_button = QPushButton("Plot in own window")
+        self.plot_window_button.setToolTip("Opens the monitor plot in a separate window that follows every judged pair "
+                                           "(for a small screen). Double-clicking the plot does the same.")
+        self.plot_window_button.clicked.connect(self._open_live_plot_window)
+        grid.addWidget(self.plot_window_button, len(rows) + 2, 5)
+
+        self.snr_min_spinbox.valueChanged.connect(self._live_bounds_changed)
+        self.fraction_spinbox.valueChanged.connect(self._live_bounds_changed)
+        self.bounds_checkbox.toggled.connect(self._refresh_bounds_enabled)
+        self.bounds_group = box
+        options = self.options_grid
+        options.addWidget(box, options.rowCount(), 0, 1, max(options.columnCount(), 1))
+        self._refresh_bounds_enabled()
+
+    # the controls of the earlier method that the bounds do not use: the auto-adjust factor (clip 0.8 ... 2.0, one step
+    # x0.84 ... x1.80) and the target orbit excursion. With the bounds the amplitude comes from the S/N lower bound and
+    # the reading / hardware limits, and one step is at most Max raise.
+    EARLIER_METHOD_CONTROLS = ("amplitude_scale_label", "amplitude_min_scale_spinbox", "amplitude_max_scale_spinbox",
+                               "excursion_label", "horizontal_excursion_label", "horizontal_excursion_spinbox",
+                               "vertical_excursion_label", "vertical_excursion_spinbox")
+
+    def _refresh_bounds_enabled(self, *_):
+        on = self.bounds_checkbox.isChecked()
+        for widget in self.bounds_group.findChildren(QWidget):
+            if widget is not self.bounds_checkbox:
+                widget.setEnabled(on)
+        for name in self.EARLIER_METHOD_CONTROLS:
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not on)
+        self._refresh_amplitude_step_label()
+
+    def _refresh_amplitude_step_label(self, *_):
+        checkbox = getattr(self, "bounds_checkbox", None)
+        if checkbox is not None and checkbox.isChecked():
+            self.amplitude_step_label.setText("(not used with response bounds: one step is at most Max raise below)")
+            return
+        super()._refresh_amplitude_step_label()
+
+    def _pick_noise_file(self):
+        start = self.noise_file_input.text().strip() or self.working_directory_input.text().strip() or self.cwd
+        filename, _ = QFileDialog.getOpenFileName(self, "BPM noise table", os.path.expanduser(start),
+                                                  "CSV (*.csv);;All files (*)")
+        if filename:
+            self.noise_file_input.setText(filename)
+
+    def _pick_reference_folder(self):
+        start = self.reference_folder_input.text().strip() or self.working_directory_input.text().strip() or self.cwd
+        folder = QFileDialog.getExistingDirectory(self, "Earlier SysID folder (response for the first amplitudes)",
+                                                  os.path.expanduser(start))
+        if folder:
+            self.reference_folder_input.setText(folder)
+
+    def _live_bounds_changed(self, *_):
+        snr_min, fraction = self.snr_min_spinbox.value(), self.fraction_spinbox.value() / 100.0
+        worker = self.worker
+        if worker is not None and getattr(worker, "bounds", None) is not None:
+            worker.set_live_bounds(snr_min=snr_min, fraction_min=fraction)
+            print(f"Lower bound changed while running: S/N >= {snr_min:g} at {fraction:.0%} of the downstream BPMs "
+                  f"(used from the next pair)")
+
+    def _read_bounds_settings(self):
+        """BoundsSettings from the controls, or None when the bounds are off; False (after a message) if unusable."""
+        if not self.bounds_checkbox.isChecked():
+            self._bounds_settings, self._noise_file, self._reference_folder = None, "", ""
+            return True
+        path = os.path.expanduser(os.path.expandvars(self.noise_file_input.text().strip()))
+        if path:
+            try:
+                ab.NoiseTable.from_csv(path, self.bpm_unit)
+            except Exception as exc:
+                QMessageBox.critical(self, "BPM noise table", f"Could not read\n{path}\n\n{exc}")
+                return False
+        self._noise_file = path
+        reference = os.path.expanduser(os.path.expandvars(self.reference_folder_input.text().strip()))
+        if reference and not os.path.isdir(reference):
+            QMessageBox.critical(self, "First amplitudes", f"Not a folder:\n{reference}")
+            return False
+        self._reference_folder = reference
+        self._bounds_settings = ab.BoundsSettings(
+            snr_min=self.snr_min_spinbox.value(), fraction_min=self.fraction_spinbox.value() / 100.0,
+            reading_limit=self.reading_limit_spinbox.value(), margin=self.margin_spinbox.value(),
+            corrector_limit=self.corrector_limit_spinbox.value(), mover_limit_um=self.mover_limit_spinbox.value(),
+            max_attempts=self.max_attempts_spinbox.value(), max_raise=self.max_raise_spinbox.value(),
+            jump_upstream_median=self.jump_upstream_spinbox.value(), jump_shot_sigma=self.jump_sigma_spinbox.value(),
+            beam_min_fraction=self.beam_fraction_spinbox.value() / 100.0, probe_shots=self.probe_shots_spinbox.value(),
+            beam_scatter_max=self.beam_scatter_spinbox.value(), noise_max=self.noise_max_spinbox.value(),
+            retry_skipped=self.retry_skipped_checkbox.isChecked(), noise_shots=self.noise_shots_spinbox.value(),
+            noise_at_end=self.noise_end_checkbox.isChecked(),
+            check_frozen=not getattr(self.interface, "is_simulation", False))
         return True
+
+    def _restore_bounds_controls(self, settings, noise_file, reference_folder=None):
+        self.bounds_checkbox.setChecked(settings is not None)
+        if not settings:
+            return
+        for widget, key, scale in ((self.snr_min_spinbox, "snr_min", 1), (self.fraction_spinbox, "fraction_min", 100),
+                                   (self.reading_limit_spinbox, "reading_limit", 1), (self.margin_spinbox, "margin", 1),
+                                   (self.corrector_limit_spinbox, "corrector_limit", 1),
+                                   (self.mover_limit_spinbox, "mover_limit_um", 1),
+                                   (self.max_attempts_spinbox, "max_attempts", 1), (self.max_raise_spinbox, "max_raise", 1),
+                                   (self.jump_upstream_spinbox, "jump_upstream_median", 1),
+                                   (self.jump_sigma_spinbox, "jump_shot_sigma", 1),
+                                   (self.beam_fraction_spinbox, "beam_min_fraction", 100),
+                                   (self.probe_shots_spinbox, "probe_shots", 1), (self.noise_shots_spinbox, "noise_shots", 1),
+                                   (self.beam_scatter_spinbox, "beam_scatter_max", 1), (self.noise_max_spinbox, "noise_max", 1)):
+            if settings.get(key) is not None:
+                value = settings[key] * scale
+                widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
+        self.retry_skipped_checkbox.setChecked(bool(settings.get("retry_skipped")))
+        self.noise_end_checkbox.setChecked(bool(settings.get("noise_at_end")))
+        self.noise_file_input.setText(noise_file or "")
+        self.reference_folder_input.setText(reference_folder or "")
+
+    # --- response bounds: monitor ---------------------------------------------------------
+    def _on_beam_lost(self, reason):
+        self.setWindowTitle(f"{self._window_title_prefix()} - {self.interface.get_name()} [PAUSED: no beam]")
+        QMessageBox.warning(self, "No beam",
+                            f"{reason}\n\nNothing was saved for this state and the actuator is back at its value.\n"
+                            "Press RESUME when the beam is back: the same pair is taken again from '+'.\n"
+                            "Or press STOP, and START later on the same folder to continue from here.")
+
+    def _on_bounds_report(self, info):
+        self._last_bounds_info = info
+        self._draw_bounds_plot(self.plot_widget, info)
+        if self.sysid_plot_popup is not None and self.sysid_plot_popup.isVisible():
+            self._draw_bounds_plot(self.sysid_plot_popup.plot, info)
+
+    # --- small screens ------------------------------------------------------------------------
+    PLOT_MIN_HEIGHT = 300
+
+    def _make_options_scrollable(self):
+        """On a small screen the options (with the bounds group) took all the height and the plot was squashed:
+        the options now scroll, and the plot keeps at least PLOT_MIN_HEIGHT pixels."""
+        options = getattr(self, "options_groupbox", None)
+        parent_layout = getattr(self, "topGroupsLayout", None)
+        if options is None or parent_layout is None or parent_layout.indexOf(options) < 0:
+            return
+        index = parent_layout.indexOf(options)
+        parent_layout.removeWidget(options)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(options)
+        scroll.setMinimumHeight(120)
+        parent_layout.insertWidget(index, scroll, 1)
+        self.options_scroll = scroll
+        self.plot_widget.setMinimumHeight(self.PLOT_MIN_HEIGHT)
+
+    def _open_live_plot_window(self):
+        """The plot in its own window; it is drawn again for every judged pair (or pair of the earlier method)
+        while it is open."""
+        from SysID_GUI import PlotPopup
+        if self.sysid_plot_popup is None:
+            self.sysid_plot_popup = PlotPopup("SysID monitor (live)", parent=self)
+            screen = self.screen().availableGeometry() if self.screen() is not None else None
+            if screen is not None:
+                self.sysid_plot_popup.resize(min(1100, int(screen.width() * 0.9)), min(700, int(screen.height() * 0.8)))
+        plot = self.sysid_plot_popup.plot
+        if self._last_bounds_info is not None:
+            self._draw_bounds_plot(plot, self._last_bounds_info)
+        elif self._last_plot_data is not None:
+            self._draw_sysid_plot(plot, *self._last_plot_data)
+        else:
+            plot.figure.clear()
+            axes = plot.figure.add_subplot(111)
+            axes.axis("off")
+            axes.text(0.5, 0.5, "Waiting for the first pair: this window follows the measurement",
+                      ha="center", va="center", fontsize=11)
+            plot.draw()
+        self.sysid_plot_popup.show()
+        self.sysid_plot_popup.raise_()
+        self.sysid_plot_popup.activateWindow()
+
+    def _show_sysid_plot_popup(self):
+        if self._last_bounds_info is None and self._last_plot_data is None:
+            return self._open_live_plot_window()
+        if self._last_bounds_info is None:
+            return super()._show_sysid_plot_popup()
+        from SysID_GUI import PlotPopup
+        if self.sysid_plot_popup is None:
+            self.sysid_plot_popup = PlotPopup("SysID response bounds", parent=self)
+        self._draw_bounds_plot(self.sysid_plot_popup.plot, self._last_bounds_info)
+        self.sysid_plot_popup.show()
+        self.sysid_plot_popup.raise_()
+        self.sysid_plot_popup.activateWindow()
+
+    def _draw_bounds_plot(self, plot, info):
+        """Top: signed S/N = dO / sigma per BPM (x, y), the lower bound and the upstream side shaded.
+        Bottom: the largest |reading| of the + and - states per BPM and the reading limit."""
+        names = [str(n) for n in info["names"]]
+        n = len(names)
+        idx = np.arange(n)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            signed = {"x": np.asarray(info["d_o"]["x"], float) / np.asarray(info["sigma_x"], float),
+                      "y": np.asarray(info["d_o"]["y"], float) / np.asarray(info["sigma_y"], float)}
+        figure = plot.figure
+        figure.clear()
+        top, bottom = figure.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
+        plot.axes = top
+        width = 0.4
+        device = self._device_position_on_bpm_axis(info["label"].split(":")[0], names)
+        upstream = np.asarray(info["upstream"], bool)
+        if np.any(upstream):
+            top.axvspan(-0.5, max(np.nonzero(upstream)[0]) + 0.5, color="0.5", alpha=0.15, lw=0, label="upstream (should be 0)")
+        for offset, plane, color in ((-width / 2, "x", "C0"), (width / 2, "y", "C1")):
+            values = np.nan_to_num(signed[plane], nan=0.0)
+            moved = plane in info["planes"]
+            top.bar(idx + offset, values, width, color=color, alpha=1.0 if moved else 0.35,
+                    label=f"{plane}" + (" (judged)" if moved else ""))
+            reading = np.nan_to_num(np.asarray(info["reading"][plane], float), nan=0.0)
+            bottom.bar(idx + offset, reading, width, color=color, alpha=1.0 if moved else 0.6, label=plane)
+        for sign in (1, -1):
+            top.axhline(sign * info["snr_min"], color="C3", lw=1.2, ls="-")
+        top.set_yscale("symlog", linthresh=1.0)
+        top.axvline(device, ls="--", lw=1.5, color="purple")
+        top.legend(loc="upper left", fontsize=7, ncol=3, framealpha=0.6)
+        top.grid(color="#EEEEEE")
+        limit = info["reading_limit"]
+        bottom.axhline(limit, color="C3", lw=1.2)
+        bottom.text(n - 0.5, limit, f" limit {limit:g} {info['bpm_unit']}", color="C3", va="bottom", ha="right", fontsize=8)
+        bottom.axvline(device, ls="--", lw=1.5, color="purple")
+        bottom.set_xticks(idx)
+        bottom.set_xticklabels(names, rotation=90, fontsize=8)
+        bottom.grid(color="#EEEEEE")
+        plane_text = "/".join(info["planes"])
+        counts = f"{info.get('n_ok')}/{info.get('n_downstream')} downstream {plane_text} at S/N >= {info['snr_min']:g}" \
+            if info.get("n_downstream") else "no downstream count"
+        top.tick_params(labelbottom=False)
+        top.set_title(f"{info['label']}  try {info['attempt']}/{info['max_attempts']}  +/-{info['amplitude']:.4g} {info['unit']}"
+                      f"  ->  {info['decision']}  ({counts})", fontsize=9)
+        top.set_ylabel("S/N", fontsize=8)
+        bottom.set_ylabel(f"|reading| [{info['bpm_unit']}]", fontsize=8)
+        try:
+            figure.tight_layout(pad=0.4, h_pad=0.2)
+        except Exception:  # a very small window: keep the default layout
+            pass
+        plot.draw()
+        plot.repaint()
 
     def _actuator_selection_filename(self):
         return "actuators.txt"

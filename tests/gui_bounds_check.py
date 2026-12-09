@@ -1,0 +1,155 @@
+"""Open the combined SysID window offscreen and go through the response-bounds parts of it (2026-12-09).
+
+  - the bounds controls are there and give a BoundsSettings (check_frozen off in simulation)
+  - the record of a simulated run (tests/sim_bounded_sysid.py) is read back into the controls, with the decisions summary
+  - a change of the live S/N while a worker exists reaches the worker
+  - the monitor plot is drawn for a pair with a jump and for an accepted pair (PNG files)
+  - the no-beam message changes the window title
+
+Run from system-identification/:
+    QT_QPA_PLATFORM=offscreen ../venv/bin/python tests/gui_bounds_check.py SIM_FOLDER OUT_DIR
+"""
+import json
+import os
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import numpy as np  # noqa: E402
+
+try:
+    from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+except ImportError:
+    from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+APP = QApplication.instance() or QApplication([])
+
+from machine_interfaces.Backend.State import State  # noqa: E402
+from machine_interfaces_atf2.InterfaceATF2_Ext_RFTrack import InterfaceATF2_Ext_RFTrack  # noqa: E402
+import SysID_corrector_and_mover_GUI as gui  # noqa: E402
+from system_identification import amplitude_bounds as ab  # noqa: E402
+
+
+def main(sim_folder, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    messages = []
+    QMessageBox.warning = staticmethod(lambda parent, title, text, *a, **k: messages.append((title, text)))
+    QMessageBox.information = staticmethod(lambda parent, title, text, *a, **k: messages.append((title, text)))
+    QMessageBox.critical = staticmethod(lambda parent, title, text, *a, **k: messages.append((title, text)))
+    itf = InterfaceATF2_Ext_RFTrack(jitter=0.0, bpm_resolution=0.0, nsamples=10)
+    window = gui.MainWindow(itf, os.path.join(out_dir, "unused"))
+    window.resize(1500, 1000)
+    window.show()
+    APP.processEvents()
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"{'OK ' if ok else 'BAD'} {name}" + (f": {detail}" if detail else ""))
+
+    check("bounds controls present", hasattr(window, "bounds_group") and window.bounds_checkbox.isChecked())
+    check("corrector limit default (unit not A -> 0)", window.corrector_limit_spinbox.value() == 0.0,
+          f"unit {window.corrs_unit!r}, limit {window.corrector_limit_spinbox.value()}")
+    ok = window._read_bounds_settings()
+    s = window._bounds_settings
+    check("settings from the controls", ok is True and isinstance(s, ab.BoundsSettings) and s.check_frozen is False,
+          f"snr_min {s.snr_min}, fraction {s.fraction_min}, reading {s.reading_limit}, probe {s.probe_shots}")
+    window.reference_folder_input.setText(sim_folder)
+    window.beam_scatter_spinbox.setValue(7.0)
+    window._read_bounds_settings()
+    check("no-beam and first-amplitude fields", window._bounds_settings.beam_scatter_max == 7.0
+          and window._bounds_settings.noise_max == ab.BoundsSettings().noise_max
+          and window._bounds_settings.probe_shots == 3 and window._reference_folder == sim_folder,
+          f"scatter {window._bounds_settings.beam_scatter_max}, reference {window._reference_folder}")
+    window.reference_folder_input.setText(os.path.join(sim_folder, "not_there"))
+    check("a reference folder that does not exist stops START", window._read_bounds_settings() is False
+          and messages and messages[-1][0] == "First amplitudes")
+    window.reference_folder_input.setText("")
+    window.beam_scatter_spinbox.setValue(ab.BoundsSettings().beam_scatter_max)
+    window.bounds_checkbox.setChecked(False)
+    window._read_bounds_settings()
+    check("bounds off -> earlier method", window._bounds_settings is None
+          and not window.snr_min_spinbox.isEnabled() and window.amplitude_max_scale_spinbox.isEnabled()
+          and "one step" in window.amplitude_step_label.text())
+    window.bounds_checkbox.setChecked(True)
+    check("bounds on -> auto-adjust factor (0.8 ... 2.0) and target excursion greyed out",
+          not window.amplitude_max_scale_spinbox.isEnabled() and not window.horizontal_excursion_spinbox.isEnabled()
+          and "not used" in window.amplitude_step_label.text(), window.amplitude_step_label.text())
+
+    # small screen (2026-12-09): the options scroll and the plot keeps its height; the plot opens in its own window
+    window.resize(1280, 720)
+    APP.processEvents()
+    check("small window: plot keeps its height, options scroll", window.plot_widget.height() >= window.PLOT_MIN_HEIGHT
+          and hasattr(window, "options_scroll"), f"plot {window.plot_widget.width()}x{window.plot_widget.height()} px")
+    window.grab().save(os.path.join(out_dir, "window_1280x720.png"))
+    window.plot_window_button.click()
+    APP.processEvents()
+    check("plot in its own window before any pair", window.sysid_plot_popup is not None
+          and window.sysid_plot_popup.isVisible())
+    window.sysid_plot_popup.close()
+    window.resize(1500, 1000)
+    APP.processEvents()
+
+    record = json.load(open(os.path.join(sim_folder, "sysid_settings.json")))
+    text = window._restore_settings(record)
+    print("   restore message: " + text.replace("\n", " | "))
+    rb = record["settings"]["response_bounds"]
+    check("record read back into the controls", abs(window.snr_min_spinbox.value() - rb["snr_min"]) < 1e-9
+          and abs(window.corrector_limit_spinbox.value() - rb["corrector_limit"]) < 1e-3
+          and "Response bounds:" in text)
+    window._read_bounds_settings()  # as START does
+
+    worker = gui.CombinedWorker(itf, None, ["ZH7X", "ZV10X"], list(record["settings"]["bpms"]), np.ones(2) * 0.136,
+                                np.ones(2) * 0.136, 0.5, 0.5, 0.0, 0.0, 1, sim_folder, corrector_unit="gauss*m",
+                                bpm_unit="mm", record=None, bounds=window._bounds_settings)
+    worker.noise = ab.NoiseTable.from_csv(ab.newest_noise_table(sim_folder))
+    worker.bounds_report.connect(window._on_bounds_report)
+    window.worker = worker
+    window.snr_min_spinbox.setValue(3.0)
+    check("live S/N reaches the worker", worker._settings_now().snr_min == 3.0)
+    window.snr_min_spinbox.setValue(rb["snr_min"])
+    worker._live = {}
+
+    bpms = worker.bpms
+    seq = worker._sequence
+    rejected = os.path.join(sim_folder, ab.REJECTED_FOLDER)
+    cases = (("ZH7X", 0.136, os.path.join(rejected, "DATA_ZH7X_p0000_try1_jump.pkl"),
+              os.path.join(rejected, "DATA_ZH7X_m0000_try1_jump.pkl"), "jump"),
+             ("ZV10X", None, os.path.join(sim_folder, "DATA_ZV10X_p0000.pkl"),
+              os.path.join(sim_folder, "DATA_ZV10X_m0000.pkl"), "accepted"))
+    for name, amplitude, plus_file, minus_file, tag in cases:
+        if amplitude is None:
+            amplitude = record["decisions"][f"{name}#0"]["amplitude"]
+        plus_state, minus_state = State(filename=plus_file), State(filename=minus_file)
+        up, down, own = ab.bpm_sides(name, bpms, seq)
+        plane = "x" if name.startswith("ZH") else "y"
+        result = ab.evaluate_pair(names=bpms, plus=ab.state_orbit(plus_state, bpms), minus=ab.state_orbit(minus_state, bpms),
+                                  sigma_x=worker.noise.sigma(bpms, "x"), sigma_y=worker.noise.sigma(bpms, "y"),
+                                  upstream=up, downstream=down, own=own, planes=(plane,), amplitude=amplitude,
+                                  hw_room=68.0, settings=window._bounds_settings,
+                                  shots={"+": ab.state_shots(plus_state, bpms), "-": ab.state_shots(minus_state, bpms)})
+        worker._report_bounds(name, 1, window._bounds_settings, result, "gauss*m")
+        APP.processEvents()
+        png = os.path.join(out_dir, f"monitor_{name}_{tag}.png")
+        window.plot_widget.grab().save(png)
+        window._show_sysid_plot_popup()
+        APP.processEvents()
+        window.sysid_plot_popup.resize(1200, 700)
+        APP.processEvents()
+        window._draw_bounds_plot(window.sysid_plot_popup.plot, window._last_bounds_info)
+        window.sysid_plot_popup.grab().save(png.replace(".png", "_popup.png"))
+        check(f"monitor plot for {name} ({result['decision']})", os.path.isfile(png) and window._last_bounds_info is not None,
+              png)
+    window.grab().save(os.path.join(out_dir, "window.png"))
+
+    window._on_beam_lost("ZV10X: no beam on the probe")
+    check("no-beam message and title", "[PAUSED: no beam]" in window.windowTitle() and messages
+          and messages[-1][0] == "No beam", window.windowTitle())
+    print(f"{sum(results)}/{len(results)} checks OK; pictures in {out_dir}")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1], sys.argv[2]))

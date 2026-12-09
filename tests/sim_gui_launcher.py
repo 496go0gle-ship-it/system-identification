@@ -1,0 +1,270 @@
+"""Open the combined SysID window on the RF-Track ATF2 Ext model, to try the response bounds by hand (2026-12-09).
+
+What it sets up (the same model as tests/sim_bounded_sysid.py):
+  - RF-Track ATF2 Ext, aligned, QF7FF moved in y so that MQD4BFF reads about -1.3 mm (as on the machine);
+    beam jitter 0.1, BPM resolution 10 um, 10 shots per state
+  - the SysID window with the 24 BPMs, 6 correctors and 2 movers selected, Niter 1, first amplitude 0.136 G*m
+    (= 10 mA) and 100 um, Corrector limit 68 G*m (= 5 A), noise shots 300 (short, for the simulation)
+  - a second small window "Simulated beam" with buttons: stop the beam (readings jump around / read 0),
+    bring it back, add a beam jump to the next recorded state
+
+Nothing here talks to the machine: the interface is the RF-Track model.
+How to use it: corrector-mover-bba-notes/sysid-bounds-sim-howto.md
+
+Run from system-identification/:
+    ../venv/bin/python tests/sim_gui_launcher.py                       # window + injector panel
+    ../venv/bin/python tests/sim_gui_launcher.py --auto-events         # + the jump at ZH7X '+' and beam stop at ZV10X '-'
+    ../venv/bin/python tests/sim_gui_launcher.py --reference DIR       # first amplitudes from an earlier SysID folder
+    ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START / beam back / RESUME itself
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import numpy as np  # noqa: E402
+
+
+def parse():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    parser.add_argument("--folder", default=os.path.expanduser(f"~/CERN-Flight_Simulator-Data/SIM_ATF2_Ext_bounds_{stamp}"),
+                        help="SysID folder of this run (a new one by default; give an old one to resume it)")
+    parser.add_argument("--jitter", type=float, default=0.1)
+    parser.add_argument("--resolution", type=float, default=0.01, help="BPM resolution [mm]")
+    parser.add_argument("--shots", type=int, default=10, help="shots per state")
+    parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
+    parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
+    parser.add_argument("--noise-shots", type=int, default=300)
+    parser.add_argument("--snr-min", type=float, default=1.0)
+    parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")
+    parser.add_argument("--no-orbit-offset", action="store_true", help="leave QF7FF at 0 (all readings near 0)")
+    parser.add_argument("--auto-events", action="store_true",
+                        help="also add the two events of the headless test: a jump at ZH7X '+', a beam stop at ZV10X '-'")
+    parser.add_argument("--beam-off", choices=("scatter", "zeros"), default="scatter",
+                        help="what the BPMs read during the automatic beam stop")
+    parser.add_argument("--plot-window", action="store_true",
+                        help="open the monitor plot in its own window at the start (for a small screen)")
+    parser.add_argument("--selftest", action="store_true",
+                        help="offscreen, with --auto-events: START, beam back and RESUME pressed by the script; prints a summary")
+    parser.add_argument("--timeout", type=float, default=1200.0, help="selftest: give up after this many seconds")
+    return parser.parse_args()
+
+
+def main():
+    args = parse()
+    if args.selftest:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        args.auto_events = True
+    try:
+        from PyQt6.QtCore import Qt, QTimer
+        exact = Qt.MatchFlag.MatchExactly
+        from PyQt6.QtWidgets import (QApplication, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout,
+                                     QWidget)
+    except ImportError:
+        from PyQt5.QtCore import Qt, QTimer
+        exact = Qt.MatchExactly
+        from PyQt5.QtWidgets import (QApplication, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout,
+                                     QWidget)
+    app = QApplication.instance() or QApplication(sys.argv)
+    had_platform = "QT_QPA_PLATFORM" in os.environ
+    import sim_bounded_sysid as simlib  # the model and its helpers (its offscreen default is not used here)
+    if not had_platform:
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    import SysID_corrector_and_mover_GUI as gui
+
+    # --- the model -------------------------------------------------------------------------------
+    print("Building the RF-Track ATF2 Ext model (about 10 s)...")
+    knob = 0.0 if args.no_orbit_offset else simlib.calibrate_knob()
+    itf = simlib.make_interface(args.jitter, args.resolution, args.shots, knob)
+    orbit = simlib.mean_orbit(itf, simlib.BPMS)
+    i = simlib.BPMS.index("MQD4BFF")
+    print(f"QF7FF y {knob:+.1f} um: MQD4BFF reads x {orbit['x'][i]:+.3f}, y {orbit['y'][i]:+.3f} mm; "
+          f"largest |reading| {max(np.max(np.abs(orbit['x'])), np.max(np.abs(orbit['y']))):.3f} mm")
+
+    class Injector(simlib.Events):
+        """Beam stop / beam back / one jump on demand; with auto, also the two events of the headless test."""
+
+        def __init__(self, interface, auto, mode):
+            super().__init__(interface, mode)
+            self.jump_pending = self.stop_pending = bool(auto)
+            self.jump_next = False
+
+        def get_bpms(self, names=None):
+            b = super().get_bpms(names)
+            if self.jump_next and not self.beam_off and len(b["x"]) >= 10:
+                self.jump_next = False
+                x, y = np.array(b["x"], float), np.array(b["y"], float)
+                x[5:] += 1.5
+                y[5:] += 0.8
+                b = dict(b, x=x, y=y)
+                self.log.append(f"beam jump added to a state with {len(x)} shots (shots 6-: x +1.5 mm, y +0.8 mm)")
+            return b
+
+    events = Injector(itf, args.auto_events, args.beam_off)
+
+    # --- the SysID window, filled in --------------------------------------------------------------
+    if args.selftest:
+        def note(kind):
+            return staticmethod(lambda parent, title, text, *a, **k: print(f"[{kind}] {title}: {text}"))
+        QMessageBox.warning, QMessageBox.information, QMessageBox.critical = note("warning"), note("info"), note("error")
+    window = gui.MainWindow(itf, args.folder)
+    window.working_directory_input.setText(args.folder)
+    window.nsamples_input.setText(str(args.shots))
+    window.niter_number.setText("1")
+    window.initial_hkick_settings.setText(f"{args.initial:g}")
+    window.initial_vkick_settings.setText(f"{args.initial:g}")
+    window.mover_initial_x_input.setText(f"{args.mover_initial:g}")
+    window.mover_initial_y_input.setText(f"{args.mover_initial:g}")
+    window.bounds_checkbox.setChecked(True)
+    window.corrector_limit_spinbox.setValue(5.0 * simlib.GM_PER_A)
+    window.noise_shots_spinbox.setValue(args.noise_shots)
+    window.snr_min_spinbox.setValue(args.snr_min)
+    window.reference_folder_input.setText(args.reference)
+    for widget, names in ((window.correctors_list, simlib.CORRECTORS + simlib.MOVERS), (window.bpms_list, simlib.BPMS)):
+        widget.clearSelection()
+        for name in names:
+            for item in widget.findItems(name, exact):
+                item.setSelected(True)
+    chosen = [item.text() for item in window.correctors_list.selectedItems()]
+    print(f"Selected: {len(chosen)} actuators ({', '.join(chosen)}), "
+          f"{len(window.bpms_list.selectedItems())} BPMs; folder {args.folder}")
+    screen = app.primaryScreen().availableGeometry() if app.primaryScreen() is not None else None
+    if screen is not None and not args.selftest:
+        window.resize(min(1500, screen.width()), min(1000, screen.height()))
+    else:
+        window.resize(1500, 1000)
+    window.show()
+    if args.plot_window:
+        window._open_live_plot_window()
+
+    # --- the injector panel -------------------------------------------------------------------------
+    panel = QWidget()
+    panel.setWindowTitle("Simulated beam (RF-Track) - injector")
+    layout = QVBoxLayout(panel)
+    status = QLabel()
+    layout.addWidget(status)
+
+    def stop_beam(mode):
+        events.beam_off_mode, events.beam_off = mode, True
+        events.log.append(f"beam stopped by hand ({'readings jump around' if mode == 'scatter' else 'readings 0'})")
+
+    def beam_back():
+        events.beam_off = False
+        events.log.append("beam back (press RESUME in the SysID window if it paused)")
+
+    def arm_jump():
+        events.jump_next = True
+        events.log.append("jump armed: added to the next state read with 10 or more shots")
+
+    for text, action in (("Stop beam: readings jump around (expected on the machine)", lambda: stop_beam("scatter")),
+                         ("Stop beam: readings 0", lambda: stop_beam("zeros")),
+                         ("Beam back", beam_back),
+                         ("Beam jump in the next recorded state", arm_jump)):
+        button = QPushButton(text)
+        button.clicked.connect(action)
+        layout.addWidget(button)
+    layout.addWidget(QLabel("After 'Beam back', press RESUME in the SysID window.\n"
+                            + ("Automatic events: jump at ZH7X '+', beam stop at ZV10X '-'." if args.auto_events
+                               else "No automatic events (start with --auto-events for the two of the headless test).")))
+    log_view = QPlainTextEdit()
+    log_view.setReadOnly(True)
+    layout.addWidget(log_view, 1)
+    panel.resize(460, 420)
+    if screen is not None and not args.selftest:
+        panel.move(screen.right() - 470, screen.top() + 40)
+    panel.show()
+    shown = [0]
+
+    def refresh():
+        state = ("OFF, readings jump around" if events.beam_off_mode == "scatter" else "OFF, readings 0") \
+            if events.beam_off else "on"
+        status.setText(f"Beam: {state}    jump armed: {'yes' if events.jump_next else 'no'}")
+        for line in events.log[shown[0]:]:
+            log_view.appendPlainText(f"{time.strftime('%H:%M:%S')}  {line}")
+            print(f"[injector] {line}")
+        shown[0] = len(events.log)
+
+    timer = QTimer()
+    timer.timeout.connect(refresh)
+    timer.start(300)
+    refresh()
+
+    # --- selftest: the script plays the operator --------------------------------------------------------
+    if args.selftest:
+        t0 = time.time()
+        state = {"started": False, "pauses": 0, "code": 1}
+
+        def operator():
+            if not state["started"]:
+                state["started"] = True
+                print("[selftest] START pressed")
+                window.start_button.click()
+                return
+            worker = window.worker
+            if worker is not None and getattr(worker, "paused", False) and getattr(worker, "running", True):
+                state["pauses"] += 1
+                if state["pauses"] > 5:
+                    print("[selftest] more than 5 pauses: STOP pressed")
+                    window.stop_button.click()
+                    return
+                beam_back()
+                print("[selftest] beam back, RESUME pressed")
+                window.resume_button.click()
+                return
+            if window.thread is None and window.worker is None:
+                refresh()
+                window.grab().save(os.path.join(args.folder, "selftest_window.png"))
+                panel.grab().save(os.path.join(args.folder, "selftest_injector.png"))
+                state["code"] = summary(args.folder, events, time.time() - t0)
+                app.quit()
+            elif time.time() - t0 > args.timeout:
+                print(f"[selftest] no end after {args.timeout:.0f} s: STOP pressed")
+                window.stop_button.click()
+
+        driver = QTimer()
+        driver.timeout.connect(operator)
+        driver.start(1000)
+        app.exec()
+        return state["code"]
+    return app.exec()
+
+
+def summary(folder, events, seconds):
+    """Print what the run left in the folder; 0 when every actuator was accepted and the events were handled."""
+    record_file = os.path.join(folder, "sysid_settings.json")
+    if not os.path.isfile(record_file):
+        print(f"[selftest] no {record_file}")
+        return 1
+    record = json.load(open(record_file))
+    decisions = record.get("decisions") or {}
+    print(f"\n[selftest] finished in {seconds:.0f} s; folder {folder}")
+    for label, info in decisions.items():
+        print(f"   {label:12s} {info.get('decision', ''):32s} tries {info.get('attempts', '')}  "
+              f"amplitude {float(info.get('amplitude') or 0):.4g}  {info.get('reason', '')[:70]}")
+    data = sorted(os.path.basename(p) for p in glob.glob(os.path.join(folder, "DATA_*.pkl")))
+    rejected = sorted(os.path.basename(p) for p in glob.glob(os.path.join(folder, "rejected_pairs", "*.pkl")))
+    accepted = [label for label, info in decisions.items() if info.get("decision") == "accepted"]
+    kinds = [e.get("kind") for e in record.get("events") or []]
+    print(f"   DATA files {len(data)} (2 x accepted {2 * len(accepted)}); rejected_pairs/: {', '.join(rejected) or 'none'}")
+    print(f"   events in the record: {', '.join(sorted(set(k for k in kinds if k)))}")
+    print(f"   injector: {' | '.join(events.log)}")
+    final = [label for label, info in decisions.items() if info.get("final")]
+    skipped = [label for label in final if label not in accepted]
+    ok = (len(decisions) == 10 and len(final) == 10 and len(data) == 2 * len(accepted)
+          and any("jump" in name for name in rejected) and any("no_beam" in name for name in rejected))
+    print(f"[selftest] {'OK' if ok else 'NOT OK'}: all 10 judged ({len(accepted)} accepted"
+          + (f"; skipped {', '.join(skipped)}: tick 'Retry actuators skipped earlier' and START again" if skipped else "")
+          + "), only accepted pairs left in the folder, the jump and the beam stop taken again through the window")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

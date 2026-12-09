@@ -72,3 +72,57 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
   - Restoring into a new window brought back the settings and selection.
   - Not yet checked on the machine.
 - Noticed, unchanged: `SysID_GUI.py` divides its error bars by the square root of the number of BPMs instead of the number of shots (`nsamples = stdx.size`). This affects the plotted error bars only; the record's signal/noise uses the shot count.
+
+## Amplitude set per actuator by a lower and an upper bound on the response (Response bounds, added 2026-12-09, not committed)
+- **Why:** the automatic adjustment matches the largest change among the selected BPMs to a target. On the machine (2026-11-19 and 20), about half of the correctors left more than half of their downstream BPMs below the noise, and a pair with a beam jump (ZH7X) went into R. This follows the requirements of 12/9: an S/N lower bound; upper bounds of 2 mm reading, 5 A corrector and 1000 µm mover; zero upstream; a skip when the bound cannot be reached; and a resume after a beam loss. The review is in `corrector-mover-bba-notes/sysid-requirements-review-1209.md`.
+- **Change:**
+  - New file `system_identification/amplitude_bounds.py`, with functions that do not use Qt: the noise table, upstream and downstream BPMs, S/N (|ΔO| ÷ σ), the amplitude allowed by the upper bounds, the decision, and the jump and beam checks.
+  - A "Response bounds" group in the window, on by default. When it is off, the earlier automatic adjustment runs. The S/N lower bound and the fraction can be changed while running; the change applies from the next pair.
+  - At START, the BPMs are read with nothing moved (1800 shots by default). `NOISE_<time>.pkl` and `bpm_noise_<time>.csv` are kept in the folder. A chosen table file is used instead.
+  - Each actuator (each plane of a mover) is taken in attempts:
+    - right after each setting, 2 shots are read (the probe);
+    - with no beam, the actuator goes back and the run pauses;
+    - with a reading above the limit, the actuator goes back and the amplitude is lowered.
+  - After '+' and '−' are recorded, the pair is checked for beam, the reading limit, a jump and the lower bound, in that order. It is then accepted, taken again (at most 3 attempts, at most ×3 per attempt), or skipped with a reason. A pair that is not used goes to `rejected_pairs/` and never enters R.
+  - `sysid_settings.json` gains `decisions` (one per actuator) and `events` (noise, no beam, probe above the limit, old half pair). Each pair's `bounds` holds the S/N per BPM.
+  - Resume in the same folder:
+    - accepted pairs are neither retaken nor judged again;
+    - skipped actuators are measured only with "Retry actuators skipped earlier", and an actuator whose attempts were used up continues from its last amplitude;
+    - a half pair older than 60 s is retaken on both sides.
+  - Monitor plot: the signed S/N per BPM, with the lower bound and the upstream side shaded, and the largest |reading| of ± with the 2 mm line. Double-click for a separate window.
+- **Checked:**
+  - `tests/test_amplitude_bounds.py`: all 14 unit tests pass.
+  - `tests/sim_bounded_sysid.py`: all 8 checks pass. It runs on RF-Track (`ATF2_Ext_RFT`) with 6 correctors, 2 movers (4 planes) and 24 BPMs, and adds a beam jump and a beam stop. With S/N ≥ 1, 10 of 10 were accepted and the largest recorded reading was 1.89 mm. Only the accepted pairs stayed in the folder, and the response-matrix code built R from it.
+  - `tests/gui_bounds_check.py` (window opened offscreen): all 9 checks pass.
+  - The simulation found one bug, now fixed: a resume overwrote the record of accepted pairs with the initial amplitude.
+  - Not yet checked on the machine.
+
+## No-beam check for scattered readings, first amplitude from an earlier SysID, and a launcher to try the window (added 2026-12-09, not committed)
+- **Why:** the experimenter asked four things. Without beam, the readings may jump around rather than read 0. Can the first amplitude be worked out from the chosen S/N? Was the 2.0× cap of the 0.8–2.0 adjustment removed? And they want to run the window on the simulation themselves.
+- **Change:**
+  - `amplitude_bounds.py`, no-beam checks:
+    - `shot_scatter()` and `scatter_check()`: a state counts as no beam when, in half or more of its successive shot pairs, the median over the BPMs of |shot k+1 − shot k| / (√2 σ) is above `beam_scatter_max` (5).
+    - `probe_beam_check()`: checks the last two probe shots, and the upstream BPMs against the orbit before moving.
+    - `noise_check()`: the noise measured at START is not used when the median σ is above `noise_max` (0.2 mm).
+    - `beam_check()` also checks the scatter when σ is given.
+    - The default of `probe_shots` is now 3.
+  - `amplitude_bounds.py`, first amplitude:
+    - `ReferenceResponse.from_folder()` reads the response per unit amplitude from the ± pairs of an earlier SysID folder. The amplitude is half the difference of bdes / xdes / ydes between the two states.
+    - `start_amplitude()` takes the smallest of: the amplitude needed for the lower bound × 1.2, the reading limit, the hardware room, and `start_max_factor` (10) × the reference amplitude. When the reference response was inside its noise, it gives an at-least value.
+  - New file `system_identification/start_amplitudes.py` prints the table of first amplitudes the day before. `--write` writes an Initial amplitudes file.
+  - Window:
+    - new fields "No beam: shot-to-shot >", "median sigma <=" and "First amplitudes from";
+    - with the bounds on, the Auto-adjust factor (0.8–2.0) and the Target orbit excursion are greyed out.
+  - The orbit before moving is read again after RESUME, and is not made from a pair with a jump or without beam.
+  - Small screens: the Options group scrolls, and the plot in the window keeps at least 300 pixels. "Plot in own window" opens the plot in a separate window that is redrawn for every pair; it opens even before the first pair. The launcher's `--plot-window` opens it at the start.
+  - New file `tests/sim_gui_launcher.py`: it opens the window on RF-Track with buttons for a beam stop and a jump, and `--selftest` runs from START to the end unattended. Also new: `tests/sim_selection/`.
+  - `tests/sim_bounded_sysid.py` gains `--beam-off scatter|zeros` and `--reference`.
+- **Checked:**
+  - All 18 unit tests and all 12 window checks pass.
+  - Simulation (8 checks): the probe stopped and the pair was retaken whether the readings jumped around or read 0 during the beam stop.
+  - With the first amplitude from a reference at S/N 3, 10 of 10 planes were accepted in the first START, and the attempts fell from 21 to 11.
+  - Through the window (selftest):
+    - at S/N 1, two runs out of three gave 10/10, and in the third ZH8X used up its attempts;
+    - at S/N 3 with a reference, the run gave 10/10.
+  - `start_amplitudes` read all 63 planes of the 2026-11-20 machine folder.
+  - Not yet checked on the machine.
