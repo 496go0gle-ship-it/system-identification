@@ -124,3 +124,9 @@
   - 窓を通したセルフテスト：S/N 1 で 3 回中 2 回は 10/10（1 回は ZH8X が試行を使い切った）、S/N 3 と参照フォルダで 10/10。
   - 11/20 の実機のフォルダで `start_amplitudes` を動かし、63 面の応答を読めた。
   - 実機ではまだ確認していません。
+
+- 2026-12-10（BBA の窓のシミュレーション）
+  - 新しいファイル `tests/sim_bba_gui_launcher.py`：統合版 BBA の窓（beam-based-alignment の `BBA_corrector_and_mover_GUI.py`）を、SysID のシミュレーションと同じ模型（まっすぐ、QF7FF のずれ、11/20 の雑音の表）につないで開く。既定では、11/20 の SysID と同じ台と BPM で模型の雑音の無い R を作り、Trajectory data に入れる。`--trajectory` で SysID のフォルダの R、`--misalign` でムーバーを 100 µm ずらした状態から始める。11/20 の BBA の設定を入れ、「Simulated machine」の窓に真の軌道（雑音の無い読み）を出す。`--selftest` は窓を出さずに補正を 1 回して終わる。
+  - 確認：撮ったときの軌道からモデルの R で 3 回補正すると、真の軌道の rms x／y が 66／332 → 9／79 µm。ムーバーを 100 µm ずらした状態から 10 回で 716／2478 → 5／18 µm。
+  - machine-interfaces で模型の補正電磁石の極性が逆になった（実機に合わせた）。12/10 より前に模型で撮った SysID のフォルダは、補正電磁石の列の符号が今の模型と逆なので撮り直す。`sim_bba_from_sysid.py` と `sim_bba_gui_launcher.py --trajectory` は、そういうフォルダに警告を出す。SysID のシミュレーション（`sim_gui_launcher.py --selftest`）と単体テスト 22 件は通った。
+  - 手順：`corrector-mover-bba-notes/bba-sim-howto.md`。

@@ -27,6 +27,7 @@ import io
 import os
 import sys
 import time
+from datetime import datetime
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +51,7 @@ QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Y
 import sim_bounded_sysid as simlib  # noqa: E402
 
 A_TO_GM = simlib.GM_PER_A
+POLARITY_SINCE = datetime(2026, 12, 10)  # corrector polarity of the model changed (machine-interfaces)
 
 
 def quiet(function, *args, **kwargs):
@@ -115,6 +117,11 @@ def main():
                         help="also build R from the jitter-subtracted readings (jitter_subtract_sysid.py) and correct with it")
     args = parser.parse_args()
     folder = os.path.abspath(os.path.expanduser(args.folder))
+    status = os.path.join(folder, "machine_status.pkl")
+    if os.path.isfile(status) and datetime.fromtimestamp(os.path.getmtime(status)) < POLARITY_SINCE:
+        print(f"WARNING: {folder} was taken before {POLARITY_SINCE:%Y-%m-%d}, when the corrector polarity of the model "
+              "changed (machine-interfaces, InterfaceATF2_Ext_RFTrack.CORRECTOR_POLARITY): its corrector columns have "
+              "the opposite sign of this model. Take the SysID again with tests/sim_gui_launcher.py.")
     out = os.path.abspath(args.out or os.path.join(folder, "bba_check"))
     os.makedirs(out, exist_ok=True)
     lines = []

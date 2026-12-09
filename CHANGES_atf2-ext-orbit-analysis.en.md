@@ -144,3 +144,9 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
     - at S/N 3 with a reference, the run gave 10/10.
   - `start_amplitudes` read all 63 planes of the 2026-11-20 machine folder.
   - Not yet checked on the machine.
+
+- 2026-12-10 (BBA window in the simulation)
+  - New file `tests/sim_bba_gui_launcher.py`: opens the combined BBA window (`BBA_corrector_and_mover_GUI.py` of beam-based-alignment) on the model of the SysID simulation (aligned, QF7FF offset, 11/20 noise table). By default it builds the noise-free R of the model for the actuators and BPMs of the 11/20 SysID and loads it as Trajectory data; `--trajectory` takes R from a SysID folder, `--misalign` starts with the movers offset by 100 um. The 11/20 BBA settings are set, and a "Simulated machine" window shows the true (noise-free) orbit. `--selftest` runs one correction offscreen.
+  - Checked: from the orbit as built, 3 steps with the model R took the true orbit rms x/y from 66/332 to 9/79 um; from movers offset by 100 um, 10 steps took it from 716/2478 to 5/18 um.
+  - machine-interfaces reversed the corrector polarity of the model (to match the machine). SysID folders taken on the model before 2026-12-10 have corrector columns of the opposite sign and must be taken again; `sim_bba_from_sysid.py` and `sim_bba_gui_launcher.py --trajectory` warn about such folders. The SysID simulation (`sim_gui_launcher.py --selftest`) and the 22 unit tests pass.
+  - How to: `corrector-mover-bba-notes/bba-sim-howto.md`.
