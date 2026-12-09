@@ -218,6 +218,29 @@ def test_noise_check():
     assert not ok and "in x" in reason
 
 
+def test_noise_file_that_does_not_match_the_bpms_now():
+    """2026-12-09: the real-machine noise file used in the simulation made every pair a jump (0 of 63 accepted)."""
+    s = ab.BoundsSettings()
+    rng = np.random.default_rng(3)
+    x = rng.normal(0, 0.01, (10, len(NAMES)))
+    y = rng.normal(0, 0.01, (10, len(NAMES)))
+    assert ab.noise_file_check(x, y, SIGMA, SIGMA, NAMES, s) == (True, "")
+    small = SIGMA.copy()
+    small[:3] = 0.001   # 3 of 8 BPMs: the file says 1 um, they spread 10 um
+    ok, reason = ab.noise_file_check(x, y, SIGMA, small, NAMES, s)
+    assert not ok and "in y" in reason and "B1" in reason
+    small[:2] = 0.01    # 1 of 8 (below 30%): still used
+    assert ab.noise_file_check(x, y, SIGMA, small, NAMES, s)[0]
+
+
+def test_scatter_message_names_the_limit():
+    # successive shots 0.016 apart: 1.1 x the noise; ordinary beam, but above a limit of 1 (the screenshots of 12/9)
+    x = np.array([[0.008 * (-1) ** k] * len(NAMES) for k in range(10)])
+    ok, reason = ab.scatter_check(x, x, SIGMA, SIGMA, ab.BoundsSettings(beam_scatter_max=1.0))
+    assert not ok and "No beam: shot-to-shot" in reason and "above 1 x the noise" in reason
+    assert ab.scatter_check(x, x, SIGMA, SIGMA, ab.BoundsSettings())[0]   # the default 5 keeps it
+
+
 class FakeState:
     def __init__(self, setting, y, name="ACT", n=10):
         self.setting, self.y, self.name, self.n = setting, np.asarray(y, float), name, n

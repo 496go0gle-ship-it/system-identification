@@ -392,18 +392,45 @@ class CombinedWorker(QMWorker):
                     table = self._measure_noise("start")
                     if table is None:
                         return None
+                    table.measured_now = True
         except Exception as exc:
             print(f"Stopping SysID: no usable BPM noise table ({exc})")
             self._abort_reason = f"no usable BPM noise table ({exc})"
             return None
         missing = [name for name in self.bpms if name not in table.sigma_x and name not in table.sigma_y]
         print("  " + table.summary(self.bpms, self.bpm_unit))
+        if not getattr(table, "measured_now", False) and not self._noise_file_matches(table):
+            return None
         if missing:
             print(f"  no sigma for {', '.join(missing)}: these BPMs are left out of the S/N checks")
         if self.record is not None:
             self.record.add_event("noise", {"source": table.source, "taken_at": table.taken_at,
                                             "missing": missing})
         return table
+
+    def _noise_file_matches(self, table):
+        """A sigma table from a file: read a few shots with nothing changed and stop the run (with the reason) when
+        the BPMs spread much more than the file says (every pair would be retried as an orbit jump)."""
+        old = getattr(self.interface, "nsamples", 1)
+        try:
+            self.interface.nsamples = max(10, int(old or 0))
+            state = self.interface.get_state()
+        finally:
+            self.interface.nsamples = old
+        x, y = ab.state_shots(state, self.bpms)
+        ok, _ = ab.beam_check(x, y, self.bounds)
+        if not ok:
+            return True   # no beam now: the beam checks of the pairs will pause
+        ok, reason = ab.noise_file_check(x, y, table.sigma(self.bpms, "x"), table.sigma(self.bpms, "y"),
+                                         self.bpms, self.bounds)
+        if ok:
+            return True
+        print(f"Stopping SysID: {reason}")
+        self._abort_reason = reason
+        if self.record is not None:
+            self.record.add_event("noise file does not match", {"source": table.source, "reason": reason})
+        self.error.emit(reason)
+        return False
 
     def _measure_noise(self, when):
         """Read noise_shots shots with nothing changed; keep the raw shots (NOISE_*.pkl) and the sigma table."""
@@ -640,6 +667,7 @@ class CombinedWorker(QMWorker):
             print(f"  WARNING: {name} was not found in the sequence; every BPM counts as downstream")
         result = None
 
+        beam_retakes = 0   # no-beam retakes in a row for this pair (a dip of the beam passes without a pause)
         while self.running:
             settings = self._settings_now()
             if attempt >= settings.max_attempts:
@@ -686,7 +714,18 @@ class CombinedWorker(QMWorker):
                 self._restore_after(label, moved, restore)
                 moved = False
                 ab.move_pair_out(self.output_dir, files.values(), "no beam", f"try{attempt + 1}")
-                self._pause_for_beam(f"{label}: {lost}")
+                if beam_retakes < settings.beam_retakes:
+                    # a short dip of the beam (discharges upstream): wait, then take the same pair again
+                    beam_retakes += 1
+                    print(f"  {label}: {lost}; actuator back, taking the pair again in {settings.beam_retake_wait_s:g} s "
+                          f"({beam_retakes}/{settings.beam_retakes} before pausing)")
+                    if self.record is not None:
+                        self.record.add_event("beam dip", {"actuator": label, "iteration": iteration,
+                                                           "retake": beam_retakes, "reason": str(lost)})
+                    time.sleep(max(0.0, settings.beam_retake_wait_s))
+                    continue
+                beam_retakes = 0
+                self._pause_for_beam(f"{label}: {lost} ({settings.beam_retakes} retake(s) without beam)")
                 if self.running:
                     self._read_baseline()  # the orbit with nothing moved after the beam came back
                 continue  # the same attempt again, from '+'
@@ -706,6 +745,7 @@ class CombinedWorker(QMWorker):
                 return  # stopped (a half pair left in the folder is handled when the run is resumed)
 
             attempt += 1
+            beam_retakes = 0
             if probe_problem is not None:
                 reason, safe = probe_problem
                 ab.move_pair_out(self.output_dir, files.values(), "reading limit", f"try{attempt}")
@@ -1307,6 +1347,10 @@ class MainWindow(CorrectorSysIDWindow):
         self.probe_shots_spinbox = ispin(d.probe_shots, 0, 20,
                                          "Shots read right after each setting; the last one is checked against the reading "
                                          "limit before recording (0 = no probe).")
+        self.beam_retakes_spinbox = ispin(d.beam_retakes, 0, 10,
+                                          f"On no beam, put the actuator back, wait {d.beam_retake_wait_s:g} s and take the pair "
+                                          f"again this many times before pausing (0 = pause at once). Dips of 1-5 shots "
+                                          f"happen often: 8 in 10 minutes on 11/20 14:30-14:40.")
         self.noise_file_input = QLineEdit()
         self.noise_file_input.setPlaceholderText("sigma table CSV (bpm-noise format); empty = measure at START")
         self.noise_file_button = QPushButton("Browse...")
@@ -1321,9 +1365,10 @@ class MainWindow(CorrectorSysIDWindow):
         self.beam_fraction_spinbox = spin(100 * d.beam_min_fraction, 1.0, 100.0, 10.0, 0,
                                           "A shot has beam when this share of the BPMs read (finite, not 0) [%].")
         self.retry_skipped_checkbox = QCheckBox("Retry actuators skipped earlier")
-        self.beam_scatter_spinbox = spin(d.beam_scatter_max, 1.0, 1000.0, 1.0, 1,
+        self.beam_scatter_spinbox = spin(d.beam_scatter_max, 3.0, 1000.0, 1.0, 1,
                                          "No beam when the readings jump around from shot to shot: median over the BPMs of "
-                                         "|shot k+1 - shot k| / (sqrt2 sigma) above this (noise only: about 0.7).")
+                                         "|shot k+1 - shot k| / (sqrt2 sigma) above this in half of the shot pairs. With beam "
+                                         "it is about 0.5-0.7 (11/19-20: 99% of the pairs below 2), so the smallest value is 3.")
         self.noise_max_spinbox = spin(d.noise_max, 0.001, 1000.0, 0.05, 3,
                                       f"Noise measured at START is not used (pause) when the median sigma is above this "
                                       f"[{self.bpm_unit}]: no beam or unstable beam.")
@@ -1370,14 +1415,16 @@ class MainWindow(CorrectorSysIDWindow):
         grid.addWidget(self.probe_shots_spinbox, len(rows) + 1, 1)
         grid.addWidget(QLabel("No beam: shot-to-shot >"), len(rows) + 1, 2)
         grid.addWidget(self.beam_scatter_spinbox, len(rows) + 1, 3)
-        grid.addWidget(self.retry_skipped_checkbox, len(rows) + 1, 4, 1, 2)
-        grid.addWidget(QLabel("First amplitudes from"), len(rows) + 2, 0)
-        grid.addWidget(reference_box, len(rows) + 2, 1, 1, 4)
+        grid.addWidget(QLabel("then take again before pausing"), len(rows) + 1, 4)
+        grid.addWidget(self.beam_retakes_spinbox, len(rows) + 1, 5)
+        grid.addWidget(self.retry_skipped_checkbox, len(rows) + 2, 0, 1, 2)
+        grid.addWidget(QLabel("First amplitudes from"), len(rows) + 3, 0)
+        grid.addWidget(reference_box, len(rows) + 3, 1, 1, 4)
         self.plot_window_button = QPushButton("Plot in own window")
         self.plot_window_button.setToolTip("Opens the monitor plot in a separate window that follows every judged pair "
                                            "(for a small screen). Double-clicking the plot does the same.")
         self.plot_window_button.clicked.connect(self._open_live_plot_window)
-        grid.addWidget(self.plot_window_button, len(rows) + 2, 5)
+        grid.addWidget(self.plot_window_button, len(rows) + 3, 5)
 
         self.snr_min_spinbox.valueChanged.connect(self._live_bounds_changed)
         self.fraction_spinbox.valueChanged.connect(self._live_bounds_changed)
@@ -1460,6 +1507,7 @@ class MainWindow(CorrectorSysIDWindow):
             jump_upstream_median=self.jump_upstream_spinbox.value(), jump_shot_sigma=self.jump_sigma_spinbox.value(),
             beam_min_fraction=self.beam_fraction_spinbox.value() / 100.0, probe_shots=self.probe_shots_spinbox.value(),
             beam_scatter_max=self.beam_scatter_spinbox.value(), noise_max=self.noise_max_spinbox.value(),
+            beam_retakes=self.beam_retakes_spinbox.value(),
             retry_skipped=self.retry_skipped_checkbox.isChecked(), noise_shots=self.noise_shots_spinbox.value(),
             noise_at_end=self.noise_end_checkbox.isChecked(),
             check_frozen=not getattr(self.interface, "is_simulation", False))
@@ -1478,7 +1526,8 @@ class MainWindow(CorrectorSysIDWindow):
                                    (self.jump_sigma_spinbox, "jump_shot_sigma", 1),
                                    (self.beam_fraction_spinbox, "beam_min_fraction", 100),
                                    (self.probe_shots_spinbox, "probe_shots", 1), (self.noise_shots_spinbox, "noise_shots", 1),
-                                   (self.beam_scatter_spinbox, "beam_scatter_max", 1), (self.noise_max_spinbox, "noise_max", 1)):
+                                   (self.beam_scatter_spinbox, "beam_scatter_max", 1), (self.noise_max_spinbox, "noise_max", 1),
+                                   (self.beam_retakes_spinbox, "beam_retakes", 1)):
             if settings.get(key) is not None:
                 value = settings[key] * scale
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))

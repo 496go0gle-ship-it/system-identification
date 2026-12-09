@@ -81,6 +81,8 @@ class BoundsSettings:
     check_frozen: bool = True         # all shots of a state equal = no new pulse = no beam
     beam_scatter_max: float = 5.0     # readings jump around (no beam) when |shot-to-shot change| / (sqrt2 sigma) is above this
     beam_scatter_pairs: float = 0.5   # ... in this share of the successive shot pairs of a state (median over the BPMs)
+    beam_retakes: int = 3             # on no beam: put the actuator back, wait beam_retake_wait_s and take the pair
+    beam_retake_wait_s: float = 1.0   # again this many times before pausing (dips of 1-5 shots are common, 11/20)
     noise_max: float = 0.2            # median sigma above this [BPM unit] at START = no beam or unstable beam
     probe_shots: int = 3              # shots read after setting, before recording (0 = no probe); the last two
                                       # (both after the change) are also compared for the no-beam check
@@ -309,8 +311,9 @@ def scatter_check(x, y, sigma_x, sigma_y, settings, skip=None):
         return True, ""
     wild = ratios > settings.beam_scatter_max
     if wild.mean() >= settings.beam_scatter_pairs:
-        return False, (f"readings jump around from shot to shot ({np.median(ratios):.1f} x the noise in "
-                       f"{int(wild.sum())} of {ratios.size} shot pairs): no beam or unstable beam")
+        return False, (f"readings jump around from shot to shot: {int(wild.sum())} of {ratios.size} shot pairs above "
+                       f"{settings.beam_scatter_max:g} x the noise (the 'No beam: shot-to-shot' limit; median "
+                       f"{np.median(ratios):.1f}, about 0.7 with beam): no beam or unstable beam")
     return True, ""
 
 
@@ -353,6 +356,39 @@ def noise_check(table, names, settings):
         if values.size and np.median(values) > settings.noise_max:
             return False, (f"median sigma in {plane} is {np.median(values):.3g} > {settings.noise_max:g} "
                            f"(BPM unit): no beam or unstable beam while the noise was measured")
+    return True, ""
+
+
+NOISE_FILE_RATIO = 3.0   # a BPM is "noisier than the file" when its spread now is above this x its file sigma
+
+
+def noise_file_check(x, y, sigma_x, sigma_y, names, settings):
+    """(ok, reason) for a sigma table read from a file, against shots taken now with nothing changed.
+
+    Not ok when, in x or in y, at least jump_shot_fraction of the BPMs spread (1.4826 x the median absolute deviation,
+    so that a jump among the shots does not count) more than NOISE_FILE_RATIO x their file sigma: then most shots would be taken for orbit jumps and every pair would be retried (as with the noise of
+    another day, or of the real machine used in the simulation).
+    """
+    x, y = np.atleast_2d(np.asarray(x, float)), np.atleast_2d(np.asarray(y, float))
+    if x.shape[0] < 3:
+        return True, ""
+    names = [str(n) for n in names]
+    for plane, values, sigma in (("x", x, np.asarray(sigma_x, float)), ("y", y, np.asarray(sigma_y, float))):
+        usable = np.isfinite(sigma) & (sigma > 0) & (np.sum(np.isfinite(values), axis=0) >= 3)
+        if not np.any(usable):
+            continue
+        # robust spread (1.4826 x the median absolute deviation): one jump among the shots does not change it
+        v = values[:, usable]
+        spread = 1.4826 * np.nanmedian(np.abs(v - np.nanmedian(v, axis=0)), axis=0)
+        ratio = spread / sigma[usable]
+        noisy = ratio > NOISE_FILE_RATIO
+        if noisy.mean() >= settings.jump_shot_fraction:
+            worst = sorted(zip(ratio[noisy], np.asarray(names)[usable][noisy]), reverse=True)[:5]
+            listed = ", ".join(f"{name} {r:.0f}x" for r, name in worst)
+            return False, (f"the noise file does not match the BPMs now: in {plane}, {int(noisy.sum())} of "
+                           f"{int(usable.sum())} BPMs spread more than {NOISE_FILE_RATIO:g} x their file sigma "
+                           f"({listed}), so most shots would be taken for orbit jumps. Leave 'Noise sigma' empty to "
+                           f"measure the noise at START, or choose a file from today")
     return True, ""
 
 

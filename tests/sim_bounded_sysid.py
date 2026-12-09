@@ -82,6 +82,8 @@ class Events:
         self.before = {}
         self.jump_pending = True
         self.stop_pending = True
+        self.dip_pending = True   # a dip of the beam for one read (3 probe shots, about 1 s) at ZH8X '+'
+        self.dip_reads = 0
         self.beam_off = False
         self.log = []
         self._set, self._move, self._bpms = itf.set_correctors, itf.apply_qmag_xyroll, itf.get_bpms
@@ -92,6 +94,10 @@ class Events:
         value = float(np.ravel(values)[0])
         self.before.setdefault(name, float(self.itf.get_correctors(name)["bdes"][0]))
         self.last = (name, value - self.before[name])
+        if name == "ZH8X" and self.dip_pending and value > self.before[name] + 1e-12:
+            self.dip_pending = False
+            self.dip_reads = 1
+            self.log.append(f"beam dip at ZH8X '+' for one read ({time.strftime('%H:%M:%S')})")
         if name == "ZV10X" and self.stop_pending and value < self.before[name] - 1e-12:
             self.stop_pending = False
             self.beam_off = True
@@ -104,7 +110,11 @@ class Events:
 
     def get_bpms(self, names=None):
         b = self._bpms(names)
-        if self.beam_off:
+        if self.dip_reads > 0:
+            self.dip_reads -= 1
+            shape = np.shape(b["x"])
+            b = dict(b, x=np.random.uniform(-3.0, 3.0, shape), y=np.random.uniform(-3.0, 3.0, shape))
+        elif self.beam_off:
             if self.beam_off_mode == "zeros":
                 b = dict(b, x=np.zeros_like(b["x"]), y=np.zeros_like(b["y"]))
             else:
@@ -137,7 +147,7 @@ def resume_when_paused(worker, events, stop):
         time.sleep(0.2)
 
 
-def run_once(itf, folder, bounds, initial_gm, label, reference=""):
+def run_once(itf, folder, bounds, initial_gm, label, reference="", noise_file=""):
     actuators = CORRECTORS + MOVERS
     n = len(actuators)
     record = SysIDRecord(folder)
@@ -147,7 +157,7 @@ def run_once(itf, folder, bounds, initial_gm, label, reference=""):
     worker = CombinedWorker(itf, None, actuators, BPMS, initial_gm * np.ones(n), initial_gm * np.ones(n), 0.5, 0.5,
                             0.0, 0.0, 1, folder, movers=MOVERS, mover_initial_um=(100.0, 100.0),
                             mover_max_range_um=(1000.0, 1000.0), corrector_unit="gauss*m", bpm_unit="mm",
-                            record=record, bounds=bounds, noise_file="", reference_folder=reference)
+                            record=record, bounds=bounds, noise_file=noise_file, reference_folder=reference)
     reports = []
     worker.bounds_report.connect(lambda info: reports.append(info))
     install_log(folder)
@@ -296,6 +306,10 @@ def main():
     zv10_rejected = [n for n in rejected if n.startswith("DATA_ZV10X") and "no_beam" in n]
     out(f"   ZH7X jump found and retaken: {jump_seen}; final ZH7X: {decisions.get('ZH7X#0', {}).get('decision')}")
     out(f"   no-beam pauses: {len(beam_events)} ({'; '.join(e.get('reason', '') for e in beam_events)})")
+    dips = [e for e in events_rec if e.get("kind") == "beam dip"]
+    dip_ok = any(e.get("actuator") == "ZH8X" for e in dips) and not any("ZH8X" in e.get("reason", "") for e in beam_events)
+    out(f"   beam dip at ZH8X taken again without a pause: {dip_ok} (retakes recorded: "
+        f"{', '.join(str(e.get('actuator')) + ' ' + str(e.get('retake')) for e in dips)})")
     tries = sum(int(d.get("attempts") or 0) for d in decisions.values())
     out(f"   attempts in the first START: {tries} for {len(decisions)} actuator planes")
     out(f"   half pair without beam moved out: {zv10_rejected or 'none'}; final ZV10X: {decisions.get('ZV10X#0', {}).get('decision')}")
@@ -370,8 +384,8 @@ def main():
         out(f"   could not build R: {exc}")
         ok8 = False
 
-    out(f"\nChecks: 1 {ok1}, 2 {ok2}, 3 {jump_seen}, 4 {bool(beam_events) and bool(zv10_rejected)}, 5 {ok5}, "
-        f"6 {ok6 if ok6 is not None else '(nothing to retry)'}, 8 {ok8}")
+    out(f"\nChecks: 1 {ok1}, 2 {ok2}, 3 {jump_seen}, 4 {bool(beam_events) and bool(zv10_rejected)}, 4b {dip_ok}, "
+        f"5 {ok5}, 6 {ok6 if ok6 is not None else '(nothing to retry)'}, 8 {ok8}")
     with open(os.path.join(folder, "sim_check.txt"), "w") as file:
         file.write("\n".join(lines) + "\n")
 

@@ -115,6 +115,11 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
     - with the bounds on, the Auto-adjust factor (0.8–2.0) and the Target orbit excursion are greyed out.
   - The orbit before moving is read again after RESUME, and is not made from a pair with a jump or without beam.
   - Small screens: the Options group scrolls, and the plot in the window keeps at least 300 pixels. "Plot in own window" opens the plot in a separate window that is redrawn for every pair; it opens even before the first pair. The launcher's `--plot-window` opens it at the start.
+- 2026-12-09 (after the first trials on the window)
+  - No beam does not pause at once: the actuator is put back, and after 1 s the same pair is taken again from '+'. Only after 3 retakes in a row without beam (field "then take again before pausing") does the run pause. The raw data of 11/20 14:30-14:40 had 8 dips of 1-5 shots in 10 minutes. Each retake is recorded as a "beam dip" event.
+  - "No beam: shot-to-shot >" cannot go below 3: at 1 the run stopped with beam (with beam it is about 0.7). The message names the field and the value that was passed.
+  - A noise table read from a file is checked right after START against 10 shots: when 30% or more of the BPMs spread more than 3 x their file sigma (median absolute deviation, so one jump does not count), the run stops with the reason. This prevents the run in which the real-machine table was used in the simulation and 0 of 63 planes were accepted. On the 410 states of 11/19-20 it stops only on the one state where the beam was unstable for 8 shots.
+  - 20 unit tests, 15 window checks and the simulation checks (with the dip retake) pass.
   - New file `tests/sim_gui_launcher.py`: it opens the window on RF-Track with buttons for a beam stop and a jump, and `--selftest` runs from START to the end unattended. Also new: `tests/sim_selection/`.
   - `tests/sim_bounded_sysid.py` gains `--beam-off scatter|zeros` and `--reference`.
 - **Checked:**

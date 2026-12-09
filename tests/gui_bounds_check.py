@@ -78,6 +78,12 @@ def main(sim_folder, out_dir):
           not window.amplitude_max_scale_spinbox.isEnabled() and not window.horizontal_excursion_spinbox.isEnabled()
           and "not used" in window.amplitude_step_label.text(), window.amplitude_step_label.text())
 
+    # 2026-12-09: "No beam: shot-to-shot" at 1 stopped ordinary beam; the field does not go below 3
+    window.beam_scatter_spinbox.setValue(1.0)
+    check("no-beam shot-to-shot limit cannot go below 3", window.beam_scatter_spinbox.value() == 3.0,
+          f"set 1 -> {window.beam_scatter_spinbox.value():g}")
+    window.beam_scatter_spinbox.setValue(7.0)
+
     # small screen (2026-12-09): the options scroll and the plot keeps its height; the plot opens in its own window
     window.resize(1280, 720)
     APP.processEvents()
