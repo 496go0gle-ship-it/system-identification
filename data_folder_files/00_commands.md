@@ -77,7 +77,7 @@ cd $REPOS/system-identification && $PY bpm_readings_summary.py $F
 cd $REPOS/system-identification && $PY bpm_readings_summary.py $F --all
 ```
 
-## 5. 応答が雑音に埋もれた台だけを選ぶ（一部の台だけ測り直すとき）
+## 5. 応答が雑音に埋もれた台だけを選ぶ（一部の台だけ測り直すとき。12/11 は使わない【決】）
 
 振った面の下流の BPM のうち、S/N 1 以上が半分に届かない台を選び、`$F/response_plots/low_snr_actuators.txt` に書く。画面に、台ごとの数と、振幅が何倍要るかが出る。
 
@@ -97,7 +97,7 @@ cd $REPOS/system-identification && $PY pick_low_snr_actuators.py $F --snr 1 --no
 - 「First amplitudes from」に `$F` を入れる。
 - 新しいデータのフォルダを選ぶ。
 
-## 6. 初めの振幅の表を、前の日に見る
+## 6. 初めの振幅の表を、前の日に見る（First amplitudes from 用。12/11 は使わない【決】）
 
 ```bash
 cd $REPOS/system-identification && $PY -m system_identification.start_amplitudes $F --noise <雑音の表.csv> --snr-min 1
