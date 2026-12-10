@@ -86,9 +86,10 @@ class BoundsSettings:
     change_safety: float = 1.1        # "change": aim this far above change_min when raising
     change_max_raise: float = 10.0    # "change": largest factor from one attempt to the next (the largest |dO|
                                       # is far above the noise, so its proportional estimate is good)
-    keep_at_limit: bool = False       # "change": when the reading / hardware limit stops the raise below the target,
+    keep_at_limit: bool = True        # "change": when the reading / hardware limit stops the raise below the target,
                                       # take the pair at the limit and keep it (ACCEPT_AT_LIMIT) instead of skipping;
-                                      # a pair below the target at the last attempt is kept too
+                                      # a pair below the target at the last attempt is kept too. On by default
+                                      # (decision of 2026-12-10 evening); off skips such an actuator (no column in R)
     reading_limit: float = 2.0        # upper bound of |reading| while an actuator is moved [BPM unit]
     margin: float = 0.8               # A_up is computed with this share of the room to the limit
     corrector_limit: float = 5.0      # |corrector setting| limit [corrector unit]; 0 = none

@@ -346,7 +346,10 @@ class CombinedWorker(QMWorker):
         if self.bounds is not None:
             s = self.bounds
             rule = (f"accept when the largest downstream |dO| >= {s.change_min:g} {self.bpm_unit} (S/N {s.snr_min:g} "
-                    f"only drawn and counted), raise <= x{s.change_max_raise:g}" if s.criterion == ab.CRITERION_CHANGE
+                    f"only drawn and counted), raise <= x{s.change_max_raise:g}, "
+                    + ("a pair below the target at a limit or the last attempt is kept" if s.keep_at_limit
+                       else "an actuator that cannot reach the target is skipped")
+                    if s.criterion == ab.CRITERION_CHANGE
                     else f"S/N >= {s.snr_min:g} at {s.fraction_min:.0%} of the downstream BPMs")
             print(f"Response bounds: {rule}; "
                   f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
@@ -1432,10 +1435,11 @@ class MainWindow(CorrectorSysIDWindow):
         self.keep_at_limit_checkbox = QCheckBox("Keep the pair below the target (at the limit or the last attempt)")
         self.keep_at_limit_checkbox.setChecked(d.keep_at_limit)
         self.keep_at_limit_checkbox.setToolTip(
-            "With the |dO| target only. Off: an actuator whose target needs more than the reading limit (2 mm) or the "
-            "hardware limit allows is skipped (no column in R). On: the pair is taken at the largest amplitude the limit "
-            "allows and kept ('accepted: below the target, kept'), as is a pair below the target at the last attempt; "
-            "the BBA then keeps its responses at S/N >= 3.")
+            "With the |dO| target only. On (default): when the reading limit (2 mm) or the hardware limit stops the "
+            "raise below the target, the pair is taken at the largest amplitude the limit allows and kept ('accepted: "
+            "below the target, kept'), as is a pair below the target at the last attempt. Every selected BPM's reading "
+            "is recorded either way; the BBA then keeps the responses at S/N >= 3. Off: such an actuator is skipped "
+            "(no column in R).")
         self.snr_label = QLabel("S/N lower bound (live)")
         self.snr_min_spinbox = spin(d.snr_min, 0.1, 1000.0, 0.5, 2,
                                     "Lower bound S/N = |dO| / sigma per BPM. Can be changed while running: used from the next pair.")
@@ -1731,7 +1735,7 @@ class MainWindow(CorrectorSysIDWindow):
                 value = settings[key] * scale
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
         self.retry_skipped_checkbox.setChecked(bool(settings.get("retry_skipped")))
-        self.keep_at_limit_checkbox.setChecked(bool(settings.get("keep_at_limit")))
+        self.keep_at_limit_checkbox.setChecked(bool(settings.get("keep_at_limit", ab.BoundsSettings().keep_at_limit)))
         self.noise_end_checkbox.setChecked(bool(settings.get("noise_at_end")))
         self.ict_checkbox.setChecked(bool(settings.get("ict_check")))
         if settings.get("ict_name"):

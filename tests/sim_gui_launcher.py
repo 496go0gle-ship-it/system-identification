@@ -60,8 +60,9 @@ def parse():
                         help="accept when the largest downstream |dO| reaches --change-min (from 12/11), or the S/N "
                              "share of 12/9")
     parser.add_argument("--change-min", type=float, default=1.0, help="target of the largest downstream |dO| [mm]")
-    parser.add_argument("--keep-at-limit", action="store_true",
-                        help="keep the pair at the reading / hardware limit when the |dO| target is out of reach")
+    parser.add_argument("--keep-at-limit", action=argparse.BooleanOptionalAction, default=True,
+                        help="keep the pair below the target at the reading / hardware limit or the last attempt "
+                             "(on by default, as the window; --no-keep-at-limit skips such an actuator)")
     parser.add_argument("--snr-min", type=float, default=None,
                         help="S/N lower bound (criterion snr, default 1) or S/N line (change, default 3)")
     parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")

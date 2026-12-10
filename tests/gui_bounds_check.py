@@ -115,6 +115,8 @@ def main(sim_folder, out_dir):
     check("... and the |dO| target with the 1 mm method (S/N line 3)",
           window.working_directory_input.text() == new_folder + "_dO1mm" and window._bounds_settings.criterion ==
           ab.CRITERION_CHANGE and window.snr_min_spinbox.value() == 2.0, window.working_directory_input.text())
+    check("'Keep the pair below the target' is on by default and reaches the settings",
+          window.keep_at_limit_checkbox.isChecked() and window._bounds_settings.keep_at_limit is True)
     window.snr_min_spinbox.setValue(1.0)
     window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_SNR))
     window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_CHANGE))

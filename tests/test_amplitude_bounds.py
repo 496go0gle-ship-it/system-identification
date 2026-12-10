@@ -333,6 +333,11 @@ def test_noise_shots_csv_round_trip(tmp_path):
 
 # --- criterion "change": largest downstream |dO| >= change_min (2026-12-10) ---------------------------------
 CHANGE = ab.BoundsSettings(criterion=ab.CRITERION_CHANGE, change_min=1.0)
+CHANGE_SKIP = ab.BoundsSettings(criterion=ab.CRITERION_CHANGE, change_min=1.0, keep_at_limit=False)
+
+
+def test_change_keeps_the_pair_below_the_target_by_default():
+    assert ab.BoundsSettings().keep_at_limit is True
 
 
 def test_change_accepts_when_the_largest_downstream_change_reaches_the_target():
@@ -355,8 +360,11 @@ def test_change_raises_in_proportion_with_its_own_factor_limit():
 
 def test_change_skips_when_the_reading_limit_comes_first():
     # B4 at 1.5 mm, moves 0.4 mm: room 0.5 mm -> A_up = 0.8 * 0.5 / 0.4 * A = A, below the 2.5 A needed
-    r = judge([0, 0, 0, 0.4, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 1.5, 0, 0, 0, 0], settings=CHANGE)
+    r = judge([0, 0, 0, 0.4, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 1.5, 0, 0, 0, 0], settings=CHANGE_SKIP)
     assert r["decision"] == ab.SKIP_READING and r["limiting_bpm"] == "B4:y"
+    # by default (keep on) the same pair is at the limit and kept
+    r = judge([0, 0, 0, 0.4, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 1.5, 0, 0, 0, 0], settings=CHANGE)
+    assert r["decision"] == ab.ACCEPT_AT_LIMIT and r["limiting_bpm"] == "B4:y"
 
 
 def test_change_leaves_out_bpms_without_sigma_and_the_other_plane():
@@ -413,5 +421,18 @@ def test_change_keep_at_limit_takes_the_pair_at_the_limit_and_keeps_it():
     r = judge([0, 0, 0, 0.4, 0.04, 0, 0, 0], o0_y=o0, amplitude=0.04, settings=keep)
     assert r["decision"] == ab.ACCEPT_AT_LIMIT and r["accepted"] and ab.is_accepted(r["decision"])
     # without the option the same pair is skipped
-    r = judge([0, 0, 0, 0.4, 0.04, 0, 0, 0], o0_y=o0, amplitude=0.04, settings=CHANGE)
+    r = judge([0, 0, 0, 0.4, 0.04, 0, 0, 0], o0_y=o0, amplitude=0.04, settings=CHANGE_SKIP)
     assert r["decision"] == ab.SKIP_READING and not r["accepted"]
+
+
+def test_change_keeps_the_last_attempt_below_the_target():
+    up, down, own = ab.bpm_sides("ACT", NAMES, SEQUENCE)
+    plus, minus = pair([0, 0, 0, 0.5, 0.01, 0, 0, 0])
+    common = dict(names=NAMES, plus=plus, minus=minus, sigma_x=SIGMA, sigma_y=SIGMA, upstream=up, downstream=down,
+                  own=own, planes=("y",), amplitude=0.01, hw_room=5.0)
+    r = ab.evaluate_pair(**common, settings=CHANGE, last_attempt=True)
+    assert r["decision"] == ab.ACCEPT_AT_LIMIT and r["max_change"] == pytest.approx(0.5)
+    r = ab.evaluate_pair(**common, settings=CHANGE, last_attempt=False)
+    assert r["decision"] == ab.RETRY_LOW
+    r = ab.evaluate_pair(**common, settings=CHANGE_SKIP, last_attempt=True)
+    assert r["decision"] == ab.RETRY_LOW

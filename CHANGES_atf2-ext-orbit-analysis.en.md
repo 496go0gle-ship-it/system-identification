@@ -190,3 +190,8 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
     - `Keep` on (this version: the last-attempt pair is kept too): 71 planes accepted (41 at 1 mm, 30 kept below the target); only ZV3X used up its attempts (the third read above the limit on the probe). BBA (71 columns): 17 / 53 um with S/N >= 3, 17 / 44 um with every response.
     - The window checks (`tests/gui_bounds_check.py`): 25 pass (new: the `_dO1mm` name and the S/N line at 3 for the 1 mm method).
   - Not yet tried on the machine.
+
+## "Keep the pair below the target" on by default (2026-12-10 evening)
+- **Decision (2026-12-10 evening):** "Keep the pair below the target (at the limit or the last attempt)" is on by default (there is no reason to turn it off for now). "Accept at 1 mm" means: when the change of any one BPM exceeds 1 mm, the readings of every selected BPM at that amplitude are recorded as the SysID data. Which elements of the column are used is decided only in the BBA, by S/N.
+- **Change:** `BoundsSettings.keep_at_limit` defaults to True and the window's box is ticked by default, also when an earlier record has no value. `tests/sim_gui_launcher.py --keep-at-limit` is on by default (`--no-keep-at-limit` to turn it off).
+- **Checked:** 31 unit tests (new: the default is on; the last-attempt pair is kept) and 26 window checks pass. The code already records the readings of every selected BPM (24 BPMs x x, y) of the accepted pair in `DATA_<actuator>_p/m<iteration>.pkl` and `bpm_readings.csv` (48 rows each for ZH1X and ZV1X in the simulation).

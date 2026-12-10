@@ -170,3 +170,8 @@
     - `Keep` オン（今の版：最後の試行の組も残す）：71 面を採用（1 mm に届いた 41 面、目標の下で残した 30 面）。ZV3X だけ、3 回目がプローブの上限で撮れず試行を使い切った。BBA（71 列）は S/N 3 以上で 17／53 µm、全部の応答で 17／44 µm。
     - 窓を通した確かめ（`tests/gui_bounds_check.py`）25 項目が通った（1 mm 方式の名前 `_dO1mm` と S/N の線 3 を足した）。
   - 実機ではまだ試していません。
+
+## 「Keep the pair below the target」を既定でオンに（2026-12-10 夜）
+- **本人の決定（2026-12-10 夜）：** 「Keep the pair below the target (at the limit or the last attempt)」は既定でオン（オフにする意味が今のところない）。「1 mm を超えたら採用」は、どれか 1 台の BPM の変化が 1 mm を超えたら、その振り幅で選んだ BPM 全部の読みを SysID の記録に残すこと。列の中のどの要素を使うかは、BBA で S/N を判定するときに初めて決める。
+- **変更：** `BoundsSettings.keep_at_limit` の既定を True に、窓のチェックを既定でオンに。前のフォルダの記録に無いときもオン。`tests/sim_gui_launcher.py` の `--keep-at-limit` は既定オン（`--no-keep-at-limit` で外す）。
+- **確かめ：** 単体テスト 31 件（既定がオンであること、最後の試行の組を残すこと、を足した）、窓の確かめ 26 項目が通った。コードは前から、採用した組で選んだ BPM 全部（24 台 × x・y）の読みを `DATA_<台>_p/m<回>.pkl` と `bpm_readings.csv` に残している（シミュレーションの ZH1X・ZV1X で 48 行ずつ）。

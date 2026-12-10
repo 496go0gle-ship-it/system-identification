@@ -5,6 +5,7 @@
 - **印の意味：** 【決】は本人が決めた値。印の無い値は提案で、計画書で決める。
 - **起動のコマンド：** `00_commands.md`。
 - **12/11 の方式【決：2026-12-10】：** SysID は「振った面の下流の BPM の読みの変化 \|ΔO\| の最大が 1 mm を超えたら、その振り幅で採用」。BBA は「S/N 3 以上の応答だけで R を作る」。ΔO ＝ (O₊ − O₋) ÷ 2（振る前から片側へ振ったときの変化）。
+- **「1 mm を超えたら採用」の意味【決：2026-12-10 夜】：** どれか 1 台の BPM の変化が 1 mm を超えたら、その振り幅で、選んだ BPM 全部の読みを SysID の記録に残す（ほかの BPM の読みは捨てない）。列の中のどの要素を使うかは、BBA で S/N を判定するときに初めて決める。
 - **12/11 の実機テストでは、この 2 つのロジック以外は使わない【決：2026-12-10 夜】。** 下の表で「使わない」と書いた欄は、その値にする。前から決まっている上限（2 mm・5 A・1000 µm）と、跳び・ビーム無しの判定は、そのまま使う。
 
 ## 1. SysID 統合版（`SysID_corrector_and_mover_GUI.py`）
@@ -17,7 +18,7 @@
 | Use response bounds | オン | |
 | Accept when ／ Target max \|dO\| | max downstream \|dO\| ≥ target ／ 1 mm【決：2026-12-10】 | 起動時はこの設定。測定中に目標を変えられる。もう一つの「S/N at a share of downstream」は使わない【決】 |
 | S/N line, shown ／ Max raise (x), \|dO\| | 3 ／ ×10 | S/N は判定に使わず、図の線とログの数だけ（BBA と同じ 3）。S/N ＝ \|ΔO\| ÷ σ |
-| Keep the pair below the target (at the limit or the last attempt) | オフ【決：使わない】 | オフ：2 mm などの上限で 1 mm に届かない台はスキップ（R に列が無い）。オン：上限で撮った組と、最後の試行の組を残す。12/10 のシミュレーション（MQD4BFF の y −1.3 mm）では、オフで y の補正電磁石 13 台中 12 台がスキップされた（オンなら 72 面中 71 面が残った） |
+| Keep the pair below the target (at the limit or the last attempt) | オン【決：2026-12-10 夜、既定でオン】 | オン：2 mm などの上限か、3 回目の試行で 1 mm に届かない台も、そこで撮った組を残す（選んだ BPM 全部の読み）。使う要素は BBA の S/N 3 で決まる。オフ：その台はスキップ（R に列が無い）。12/10 のシミュレーション（MQD4BFF の y −1.3 mm）では、オンで 72 面中 71 面が残った（オフなら y の補正電磁石 13 台中 12 台がスキップ） |
 | BPM reading limit ／ Margin | 2 mm【決】／ 0.8 | |
 | Corrector \|setting\| limit ／ Mover \|position\| limit | 5 A【決】／ 1000 µm【決】 | |
 | Max attempts ／ Max raise (x), S/N | 3 ／ ×3 | Max raise (x), S/N は前の方式（S/N at a share）だけで使う |
