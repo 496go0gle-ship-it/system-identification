@@ -52,6 +52,7 @@ import sim_bounded_sysid as simlib  # noqa: E402
 
 A_TO_GM = simlib.GM_PER_A
 POLARITY_SINCE = datetime(2026, 12, 10)  # corrector polarity of the model changed (machine-interfaces)
+MOUNTED_BPM_SINCE = datetime(2026, 12, 10, 13, 0)  # the BPM on each mover moves with it in the model (machine-interfaces)
 
 
 def quiet(function, *args, **kwargs):
@@ -122,6 +123,10 @@ def main():
         print(f"WARNING: {folder} was taken before {POLARITY_SINCE:%Y-%m-%d}, when the corrector polarity of the model "
               "changed (machine-interfaces, InterfaceATF2_Ext_RFTrack.CORRECTOR_POLARITY): its corrector columns have "
               "the opposite sign of this model. Take the SysID again with tests/sim_gui_launcher.py.")
+    if os.path.isfile(status) and datetime.fromtimestamp(os.path.getmtime(status)) < MOUNTED_BPM_SINCE:
+        print(f"WARNING: {folder} was taken before {MOUNTED_BPM_SINCE:%Y-%m-%d %H:%M}, when the BPM on each mover started "
+              "to move with it in the model (InterfaceATF2_Ext_RFTrack.apply_qmag_xyroll): in its mover columns the "
+              "mover's own BPM reads about 0 instead of about -1. Take the SysID again with tests/sim_gui_launcher.py.")
     out = os.path.abspath(args.out or os.path.join(folder, "bba_check"))
     os.makedirs(out, exist_ok=True)
     lines = []

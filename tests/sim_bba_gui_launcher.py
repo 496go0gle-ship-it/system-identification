@@ -47,6 +47,7 @@ import numpy as np  # noqa: E402
 
 DEFAULT_LIKE = os.path.join(FSF, "CERN-Flight_Simulator-Data", "ATF2_Ext_20261120_110726_KickerQM_Orbit")
 POLARITY_SINCE = datetime(2026, 12, 10)  # corrector polarity of the model (machine-interfaces, CORRECTOR_POLARITY)
+MOUNTED_BPM_SINCE = datetime(2026, 12, 10, 13, 0)  # the BPM on each mover moves with it in the model (machine-interfaces)
 
 
 def parse():
@@ -141,6 +142,10 @@ def main():
             print(f"WARNING: {trajectory} was taken on {when:%Y-%m-%d %H:%M}, before the corrector polarity of the "
                   f"model changed ({POLARITY_SINCE:%Y-%m-%d}). Its corrector columns have the opposite sign of this "
                   f"model: take the SysID again with tests/sim_gui_launcher.py, or use the model R (no --trajectory).")
+        if when is not None and when < MOUNTED_BPM_SINCE:
+            print(f"WARNING: {trajectory} was taken on {when:%Y-%m-%d %H:%M}, before the BPM on each mover moved with it "
+                  f"in the model ({MOUNTED_BPM_SINCE:%Y-%m-%d %H:%M}). In its mover columns the mover's own BPM reads "
+                  f"about 0 instead of about -1: take the SysID again, or use the model R (no --trajectory).")
         actuators_file = os.path.join(trajectory, "actuators.txt")
     else:
         like = os.path.abspath(os.path.expanduser(args.like))

@@ -162,3 +162,8 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
     - On the 2026-11-20 machine folder (with the 11/20 noise table) 11 correctors were buried (all at +/-0.01 A; factors needed 1.4 to 7.1). The movers at 100 um all reached the bound.
     - Simulation: a first pass over 51 actuators (72 planes) at 0.136 G*m (0.01 A) and 100 um, then the 7 buried ones again with the first folder in "First amplitudes from" at S/N 1: 6 accepted (5 at the first attempt). Downstream BPMs at S/N >= 1: ZV1X 11/24 -> 20/24, ZV2X 9/24 -> 22/24, ZV3X 5/23 -> 21/23, ZX2X 7/22 -> 16/22, ZH6X 0/18 -> 9/18, ZH8X 7/17 -> 15/17. ZX1X used up its 3 attempts (2/24 -> 10/24): near the bound the measured S/N contains noise, does not grow in proportion to the amplitude, and the amplitude needed is underestimated.
     - The 22 unit tests pass. Not yet tried on the machine.
+
+## Warning for older model folders (BPM mounted on a mover, 2026-12-10)
+- Since 2026-12-10 13:00 the RF-Track model of machine-interfaces moves the BPM mounted on a mover with it. SysID folders taken on the model before that have about 0 (instead of about -1) at the mounted BPM of each mover column.
+- `tests/sim_bba_gui_launcher.py` (`--trajectory`) and `tests/sim_bba_from_sysid.py` warn about such folders (as for the corrector polarity).
+- Response bounds of the SysID window (`amplitude_bounds.py`) already leaves the mounted BPM out of the lower-bound count and keeps it in the reading upper bound (2 mm); unchanged.
