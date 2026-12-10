@@ -57,7 +57,7 @@ def parse():
     parser.add_argument("--shots", type=int, default=10, help="shots per state")
     parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
     parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
-    parser.add_argument("--noise-shots", type=int, default=300)
+    parser.add_argument("--noise-shots", type=int, default=100)
     parser.add_argument("--change-min", type=float, default=1.0, help="target of the largest downstream |dO| [mm]")
     parser.add_argument("--actuators", default="",
                         help="selection file as for 'Load actuators' (e.g. low_snr_actuators.txt of "
@@ -70,6 +70,9 @@ def parse():
                         help="what the BPMs read during the automatic beam stop")
     parser.add_argument("--plot-window", action="store_true",
                         help="open the monitor plot in its own window at the start (for a small screen)")
+    parser.add_argument("--retake", action="store_true",
+                        help="with --selftest: --folder is a data folder of an earlier run (with _dO1mm); the script "
+                             "presses 'Retake skipped actuators' (Yes in the list) instead of START")
     parser.add_argument("--selftest", action="store_true",
                         help="offscreen: START pressed by the script; prints a summary (no automatic events unless "
                              "--auto-events is given)")
@@ -249,8 +252,13 @@ def main():
         def operator():
             if not state["started"]:
                 state["started"] = True
-                print("[selftest] START pressed")
-                window.start_button.click()
+                if args.retake:
+                    print(f"[selftest] 'Retake skipped actuators' pressed, Yes: "
+                          f"{', '.join(s[0] for s in window._skipped_in_folder()) or 'none skipped'}")
+                    window._start_retake()
+                else:
+                    print("[selftest] START pressed")
+                    window.start_button.click()
                 return
             worker = window.worker
             if worker is not None and getattr(worker, "paused", False) and getattr(worker, "running", True):

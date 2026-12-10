@@ -19,6 +19,7 @@ system_identification/amplitude_bounds.py and corrector-mover-bba-notes/sysid-re
 """
 
 import dataclasses
+import json
 import os
 import re
 import shutil
@@ -50,8 +51,8 @@ from SysID_GUI import (
 )
 from SysID_QM_GUI import QMWorker
 from system_identification import amplitude_bounds as ab
-from system_identification.run_record import (SysIDRecord, code_versions, excitation_entry, install_log,
-                                              read_record, remove_log)
+from system_identification.run_record import (SETTINGS_FILE, SysIDRecord, code_versions, excitation_entry,
+                                              install_log, read_record, remove_log)
 
 # Quadrupoles of the ATF2 extraction line whose movers can be driven: the final-focus
 # quadrupoles. Their mover read-backs (x, y, roll) are present in the machine data of
@@ -676,7 +677,7 @@ class CombinedWorker(QMWorker):
         if earlier and earlier.get("final") and str(earlier.get("decision", "")).startswith("skipped") \
                 and not complete and not self.bounds.retry_skipped:
             print(f"{label}: skipped in an earlier run ({earlier.get('reason')}); not measured again "
-                  f"(tick 'Retry actuators skipped earlier' to measure it)")
+                  f"(press 'Retake skipped actuators' to take it again)")
             self._finish_actuator(label, iteration, earlier, measured_now=False)
             return
         if earlier and earlier.get("final") and ab.is_accepted(earlier.get("decision")) and complete:
@@ -706,10 +707,16 @@ class CombinedWorker(QMWorker):
             attempt = int(earlier.get("attempts", 0))
             amplitude = float(earlier.get("next_amplitude") or amplitude)
             print(f"{label}: continuing after attempt {attempt}, amplitude {amplitude:.5g} {unit}")
-        elif earlier and earlier.get("decision") == ab.SKIP_ATTEMPTS and earlier.get("next_amplitude"):
-            # retried on purpose: go on from where the attempts ran out, not from the initial amplitude again
+        elif (earlier and earlier.get("decision") == ab.SKIP_ATTEMPTS and earlier.get("next_amplitude")
+              and self.bounds.criterion != ab.CRITERION_CHANGE):
+            # S/N method: retried on purpose: go on from where the attempts ran out, not from the initial amplitude again
             amplitude = float(earlier["next_amplitude"])
             print(f"{label}: retried after '{ab.SKIP_ATTEMPTS}'; new attempts from {amplitude:.5g} {unit}")
+        elif earlier and str(earlier.get("decision", "")).startswith("skipped"):
+            # 'Retake skipped actuators' (2026-12-10 evening): as an actuator not taken yet, from the initial amplitude.
+            # The amplitude where the tries ran out is not used: after a beam stop it was lowered for nothing.
+            print(f"{label}: retaken after '{earlier.get('decision')}'; {self.bounds.max_attempts} new tries from the "
+                  f"initial amplitude {amplitude:.5g} {unit}")
         if room <= 0:
             info = {"decision": ab.SKIP_HARDWARE, "reason": f"setting {before:+.5g} {unit} is already at the limit",
                     "attempts": attempt, "amplitude": amplitude, "final": True}
@@ -1036,6 +1043,10 @@ class CombinedWorker(QMWorker):
                   f"max |dO| {biggest:<7} downstream S/N ok {counts:<7} {reason}")
         accepted = sum(1 for o in self.outcomes if ab.is_accepted(o[2]))
         print(f"  {accepted} of {len(self.outcomes)} accepted; rejected pairs are in {ab.REJECTED_FOLDER}/ (not used for R)")
+        skipped = [o[0] for o in self.outcomes if str(o[2]).startswith("skipped")]
+        if skipped:
+            print(f"  {len(skipped)} skipped ({', '.join(skipped)}): press 'Retake skipped actuators' to take them again "
+                  f"in this folder")
 
     # --- correctors (same procedure as SysID_GUI.Worker) --------------------------------
     def _measure_corrector(self, index, corrector, iteration):
@@ -1291,6 +1302,7 @@ class MainWindow(CorrectorSysIDWindow):
         super()._on_mode_finished()
         if self.worker is None:  # no further mode was started
             remove_log()
+        self._refresh_retake_label()
 
     def _pick_and_load_data_dir(self):
         super()._pick_and_load_data_dir()
@@ -1486,7 +1498,7 @@ class MainWindow(CorrectorSysIDWindow):
                                          "(0 = no probe).")
         self.noise_shots_spinbox = ispin(d.noise_shots, 3, 100000,
                                          "Shots of the BPM noise measurement at START: sigma of each BPM for S/N "
-                                         "(1800 = 10 min at 3.12 Hz).")
+                                         "(100 = 32 s at 3.12 Hz; 1800 = 10 min).")
         rule = QLabel(f"Below the target at a limit or at the last try, the pair is kept. Every selected BPM is recorded; "
                       f"the BBA keeps the responses at S/N >= {self.SNR_LINE_CHANGE:g}.")
         rule.setWordWrap(True)
@@ -1508,6 +1520,21 @@ class MainWindow(CorrectorSysIDWindow):
                                            "(for a small screen). Double-clicking the plot does the same.")
         self.plot_window_button.clicked.connect(self._open_live_plot_window)
         grid.addWidget(self.plot_window_button, len(rows), 5)
+        # 2026-12-10 evening: the actuators skipped in the data folder (e.g. while the beam was off) are taken again by
+        # one button, with a list to confirm; START alone never takes them again
+        self.retake_label = QLabel("")
+        self.retake_label.setWordWrap(True)
+        self.retake_button = QPushButton("Retake skipped actuators")
+        self.retake_button.setToolTip("Takes again, in the data folder above, the actuators that were skipped there (e.g. "
+                                      "while the beam was off). Each starts again from the initial amplitude, with the "
+                                      "tries of this panel. Accepted actuators are kept as they are; the BPM noise of the "
+                                      "first START of the folder is used.")
+        self.retake_button.clicked.connect(self._retake_skipped_clicked)
+        grid.addWidget(self.retake_label, len(rows) + 1, 0, 1, 5)
+        grid.addWidget(self.retake_button, len(rows) + 1, 5)
+        self.working_directory_input.textChanged.connect(self._refresh_retake_label)
+        self._retake_skipped = False
+        self._refresh_retake_label()
 
         self.change_min_spinbox.valueChanged.connect(self._live_bounds_changed)
         self.bounds_group = box
@@ -1572,9 +1599,69 @@ class MainWindow(CorrectorSysIDWindow):
             corrector_limit=self.corrector_limit_spinbox.value(), mover_limit_um=self.mover_limit_spinbox.value(),
             max_attempts=self.max_attempts_spinbox.value(), probe_shots=self.probe_shots_spinbox.value(),
             noise_shots=self.noise_shots_spinbox.value(), jump_and_beam_checks=False, ict_check=False,
-            retry_skipped=False, noise_at_end=False, check_frozen=not getattr(self.interface, "is_simulation", False))
+            retry_skipped=bool(self._retake_skipped), noise_at_end=False,
+            check_frozen=not getattr(self.interface, "is_simulation", False))
         self._tag_folder_with_snr()
         return True
+
+    # --- response bounds: taking the skipped actuators again (2026-12-10 evening) -------------------
+    def _data_folder(self):
+        text = self.working_directory_input.text().strip()
+        return os.path.expanduser(os.path.expandvars(text)).rstrip(os.sep) if text else ""
+
+    def _skipped_in_folder(self, folder=None):
+        """(label, decision, reason) of the actuators skipped in the data folder, from its record."""
+        folder = self._data_folder() if folder is None else folder
+        try:
+            with open(os.path.join(folder, SETTINGS_FILE)) as f:
+                decisions = json.load(f).get("decisions") or {}
+        except (OSError, ValueError):
+            return []
+        return [(key.split("#")[0], str(d.get("decision", "")), str(d.get("reason", ""))) for key, d in decisions.items()
+                if d.get("final") and str(d.get("decision", "")).startswith("skipped")]
+
+    def _refresh_retake_label(self, *_):
+        label = getattr(self, "retake_label", None)
+        if label is None:
+            return
+        skipped = self._skipped_in_folder()
+        if skipped:
+            label.setText(f"Skipped in this folder: {len(skipped)} ({', '.join(s[0] for s in skipped)}). "
+                          "START does not take them again; 'Retake skipped actuators' does.")
+        else:
+            label.setText("Skipped in this folder: none.")
+
+    def _retake_skipped_clicked(self):
+        """Shows the skipped actuators of the data folder; on Yes, takes them again (START on the same folder)."""
+        title = "Retake skipped actuators"
+        if self.thread is not None:
+            QMessageBox.information(self, title, "A run is in progress. Press this after it ends (or after STOP).")
+            return
+        folder = self._data_folder()
+        skipped = self._skipped_in_folder(folder)
+        if not skipped:
+            QMessageBox.information(self, title, f"No actuator was skipped in\n{folder or '(no data folder)'}")
+            self._refresh_retake_label()
+            return
+        names = "\n".join(f"  {label}: {decision}" for label, decision, _ in skipped)
+        answer = QMessageBox.question(
+            self, title,
+            f"Take these {len(skipped)} actuator(s) again in\n{folder}\n\n{names}\n\n"
+            f"Each starts again from the initial amplitude of the window, with {self.max_attempts_spinbox.value()} tries "
+            "(the same as an actuator not taken yet). Accepted actuators are kept as they are, and the BPM noise "
+            "measured at the first START of this folder is used.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_retake()
+
+    def _start_retake(self):
+        """START on the data folder with the skipped actuators taken again (the flag is used once)."""
+        print(f"Retake skipped actuators: {', '.join(s[0] for s in self._skipped_in_folder())}")
+        self._retake_skipped = True
+        try:
+            self._start_button_clicked()
+        finally:
+            self._retake_skipped = False
 
     def _tag_folder_with_snr(self):
         """A new data folder gets the target at START at the end of its name (..._Orbit_dO1mm). A folder that already

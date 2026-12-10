@@ -65,7 +65,7 @@ cd $REPOS/system-identification && $PY plot_sysid_responses.py $F
 
 ## 4b. 1 mm 方式の結果を見る（12/11）
 
-採用・スキップの 1 台 1 行は、ターミナルのログの終わり（「Response bounds summary」）。組ごとの各 BPM の読みと S/N は `$F/bpm_readings.csv`。採用した組ごとに、振った面の下流の変化の最大と、S/N 3 以上の BPM の数を出す（BBA で残る要素の目安）。
+採用・スキップの 1 台 1 行は、ターミナルのログの終わり（「Response bounds summary」）。スキップがあれば、その下に「press 'Retake skipped actuators'」と出る。撮り直しは窓のボタンで行う（`00_options.md` の終わり）。組ごとの各 BPM の読みと S/N は `$F/bpm_readings.csv`。採用した組ごとに、振った面の下流の変化の最大と、S/N 3 以上の BPM の数を出す（BBA で残る要素の目安）。
 
 ```bash
 cd $REPOS/system-identification && $PY bpm_readings_summary.py $F

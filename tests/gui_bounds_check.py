@@ -91,6 +91,39 @@ def main(sim_folder, out_dir):
     window.working_directory_input.setText(sim_folder)
     window._read_bounds_settings()
     check("a folder with data keeps its name", window.working_directory_input.text() == sim_folder)
+    check("noise at START: 100 shots by default (2026-12-10 evening)", ab.BoundsSettings().noise_shots == 100
+          and window.noise_shots_spinbox.value() == 100, str(window.noise_shots_spinbox.value()))
+
+    # 2026-12-10 evening: the skipped actuators are taken again only by 'Retake skipped actuators', with a list
+    skipped_folder = os.path.join(out_dir, "retake_folder")
+    os.makedirs(skipped_folder, exist_ok=True)
+    with open(os.path.join(skipped_folder, "sysid_settings.json"), "w") as f:
+        json.dump({"decisions": {"ZV10X#0": {"decision": ab.SKIP_ATTEMPTS, "reason": "3 attempt(s)", "final": True},
+                                 "ZH1X#0": {"decision": ab.ACCEPT, "final": True},
+                                 "ZH8X#0": {"decision": ab.RETRY_LOW, "final": False}}}, f)
+    window.working_directory_input.setText(skipped_folder)
+    APP.processEvents()
+    check("the panel lists the skipped actuators of the folder", hasattr(window, "retake_button")
+          and "ZV10X" in window.retake_label.text() and "ZH1X" not in window.retake_label.text()
+          and [x[0] for x in window._skipped_in_folder()] == ["ZV10X"], window.retake_label.text())
+    window._read_bounds_settings()
+    normal = window._bounds_settings.retry_skipped
+    started = []
+    window._start_button_clicked = lambda: started.append(window._read_bounds_settings()
+                                                          and window._bounds_settings.retry_skipped)
+    asked = []
+    QMessageBox.question = staticmethod(lambda parent, title, text, *a, **k: asked.append(text)
+                                        or QMessageBox.StandardButton.Cancel)
+    window._retake_skipped_clicked()
+    cancelled = not started and asked and "ZV10X" in asked[0]
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+    window._retake_skipped_clicked()
+    window._read_bounds_settings()
+    check("START does not retake; the button asks with the list and retakes only on Yes, once",
+          normal is False and cancelled and started == [True] and window._bounds_settings.retry_skipped is False,
+          f"START {normal}, retake {started}, after {window._bounds_settings.retry_skipped}")
+    del window._start_button_clicked
+    window.working_directory_input.setText(sim_folder)
 
     # small screen (2026-12-09): the options scroll and the plot keeps its height; the plot opens in its own window
     window.resize(1280, 720)

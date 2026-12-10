@@ -114,7 +114,7 @@ class BoundsSettings:
     start_max_factor: float = 10.0    # first amplitude from a reference: at most this many times its amplitude
     pair_max_gap_s: float = 60.0      # a half pair older than this is taken again with its other half
     retry_skipped: bool = False       # on resume, measure again actuators that an earlier run skipped
-    noise_shots: int = 1800           # shots of the noise measurement at START (10 min at 3.12 Hz)
+    noise_shots: int = 100            # shots of the noise measurement at START (32 s at 3.12 Hz; 2026-12-10 evening: 100)
     noise_at_end: bool = False        # measure the noise again when the run ends
     ict_check: bool = False           # also judge the beam from one charge monitor (ICT) of the state (2026-12-09)
     ict_name: str = "BIM:DR:nparticles"  # the DR ICT on ATF2 (11/19-20: median 0.29, lowest with beam 0.115)
@@ -509,8 +509,8 @@ def noise_file_check(x, y, sigma_x, sigma_y, names, settings):
             listed = ", ".join(f"{name} {r:.0f}x" for r, name in worst)
             return False, (f"the noise file does not match the BPMs now: in {plane}, {int(noisy.sum())} of "
                            f"{int(usable.sum())} BPMs spread more than {NOISE_FILE_RATIO:g} x their file sigma "
-                           f"({listed}), so most shots would be taken for orbit jumps. Leave 'Noise sigma' empty to "
-                           f"measure the noise at START, or choose a file from today")
+                           f"({listed}). The beam may be off or unstable now: wait for it and start again (a sigma table "
+                           f"of another day does not fit either; measure the noise at START in a new folder)")
     return True, ""
 
 
