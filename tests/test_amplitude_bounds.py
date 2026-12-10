@@ -329,3 +329,89 @@ def test_noise_shots_csv_round_trip(tmp_path):
     ok = np.isfinite(x)
     assert np.allclose(x2[ok], x[ok], rtol=1e-5) and np.allclose(y2, y, rtol=1e-5)
     assert ab.shots_csv_name("/a/NOISE_20261209_120000.pkl") == "/a/NOISE_20261209_120000_shots.csv"
+
+
+# --- criterion "change": largest downstream |dO| >= change_min (2026-12-10) ---------------------------------
+CHANGE = ab.BoundsSettings(criterion=ab.CRITERION_CHANGE, change_min=1.0)
+
+
+def test_change_accepts_when_the_largest_downstream_change_reaches_the_target():
+    # upstream B2 moves more (it is not counted); downstream largest 1.2 mm at B5
+    r = judge([0, 0.0, 0, 0.3, -1.2, 0.01, 0.001, 0.0], settings=CHANGE)
+    assert r["decision"] == ab.ACCEPT
+    assert r["max_change"] == pytest.approx(1.2) and r["max_change_at"] == "B5:y"
+
+
+def test_change_raises_in_proportion_with_its_own_factor_limit():
+    # largest 0.05 mm -> needs x20; one step at most change_max_raise (10)
+    r = judge([0, 0, 0, 0.05, 0.01, 0.001, 0, 0], settings=CHANGE)
+    assert r["decision"] == ab.RETRY_LOW
+    assert r["a_need"] == pytest.approx(0.01 * 20)
+    assert r["next_amplitude"] == pytest.approx(0.1)
+    # largest 0.5 mm -> needs x2, aims at x2.2 (change_safety 1.1)
+    r = judge([0, 0, 0, 0.5, 0.01, 0.001, 0, 0], settings=CHANGE)
+    assert r["next_amplitude"] == pytest.approx(0.022)
+
+
+def test_change_skips_when_the_reading_limit_comes_first():
+    # B4 at 1.5 mm, moves 0.4 mm: room 0.5 mm -> A_up = 0.8 * 0.5 / 0.4 * A = A, below the 2.5 A needed
+    r = judge([0, 0, 0, 0.4, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 1.5, 0, 0, 0, 0], settings=CHANGE)
+    assert r["decision"] == ab.SKIP_READING and r["limiting_bpm"] == "B4:y"
+
+
+def test_change_leaves_out_bpms_without_sigma_and_the_other_plane():
+    sigma = SIGMA.copy()
+    sigma[3] = np.nan  # B4 has no noise value
+    up, down, own = ab.bpm_sides("ACT", NAMES, SEQUENCE)
+    plus, minus = pair([0, 0, 0, 2.0, 0.3, 0, 0, 0], d_o_x=[0, 0, 0, 0, 0.5, 0, 0, 0])
+    r = ab.evaluate_pair(names=NAMES, plus=plus, minus=minus, sigma_x=SIGMA, sigma_y=sigma, upstream=up,
+                         downstream=down, own=own, planes=("y",), amplitude=0.01, hw_room=5.0,
+                         settings=dataclasses_replace(CHANGE, reading_limit=10.0))
+    assert r["max_change"] == pytest.approx(0.3) and r["max_change_at"] == "B5:y"
+    assert r["decision"] == ab.RETRY_LOW
+
+
+def dataclasses_replace(settings, **changes):
+    import dataclasses
+    return dataclasses.replace(settings, **changes)
+
+
+def test_change_first_amplitude_from_the_reference():
+    up, down, own = ab.bpm_sides("ACT", NAMES, SEQUENCE)
+    gain = {"x": np.zeros(len(NAMES)), "y": np.array([0, 0, 0, 5.0, 2.0, 1.0, 0, 0]), "amplitude": 0.01,
+            "nshots": (10, 10)}
+    r = ab.start_amplitude(gain, sigma_x=SIGMA, sigma_y=SIGMA, base_x=np.zeros(len(NAMES)), base_y=np.zeros(len(NAMES)),
+                           downstream=down, planes=("y",), hw_room=5.0, settings=CHANGE)
+    # largest gain 5 mm per unit less 2 x its noise (0.01 x sqrt(1/10 + 1/10) / 2 / 0.01 = 0.224): 1.1 mm needs 0.242
+    assert r["a_low"] == pytest.approx(1.1 / (5.0 - 2 * 0.01 * np.sqrt(0.2) / 2 / 0.01), rel=1e-6)
+
+
+def test_bpm_table_has_one_row_per_bpm_and_plane(tmp_path):
+    import csv
+    r = judge([0, 0, 0, 1.2, 0.3, 0, 0, 0], settings=CHANGE)
+    plus, minus = pair([0, 0, 0, 1.2, 0.3, 0, 0, 0])
+    path = tmp_path / ab.BPM_TABLE
+    for attempt in (1, 2):
+        ab.append_bpm_table(str(path), r, label="ACT", iteration=0, attempt=attempt, unit="A", bpm_unit="mm",
+                            plus=plus, minus=minus, before={"x": np.zeros(8), "y": np.full(8, 0.1)})
+    rows = list(csv.DictReader(open(path)))
+    assert len(rows) == 2 * 2 * len(NAMES)
+    row = next(r for r in rows if r["BPM"] == "B4" and r["plane"] == "y")
+    assert row["side"] == "downstream" and row["judged"] == "1" and row["decision"] == ab.ACCEPT
+    assert float(row["plus [mm]"]) == pytest.approx(1.2) and float(row["minus [mm]"]) == pytest.approx(-1.2)
+    assert float(row["S/N"]) == pytest.approx(120) and float(row["before [mm]"]) == pytest.approx(0.1)
+    assert next(r for r in rows if r["BPM"] == "B1")["side"] == "upstream"
+
+
+def test_change_keep_at_limit_takes_the_pair_at_the_limit_and_keeps_it():
+    keep = dataclasses_replace(CHANGE, keep_at_limit=True)
+    o0 = [0, 0, 0, 1.5, 0, 0, 0, 0]
+    # A = 0.01 moves B4 by 0.1 mm: room 0.5 mm -> cap 0.8 * 0.5 / 0.1 * 0.01 = 0.04; 1 mm needs 0.1
+    r = judge([0, 0, 0, 0.1, 0.01, 0, 0, 0], o0_y=o0, settings=keep)
+    assert r["decision"] == ab.RETRY_LOW and r["next_amplitude"] == pytest.approx(0.04, rel=0.05)
+    # at the cap: kept
+    r = judge([0, 0, 0, 0.4, 0.04, 0, 0, 0], o0_y=o0, amplitude=0.04, settings=keep)
+    assert r["decision"] == ab.ACCEPT_AT_LIMIT and r["accepted"] and ab.is_accepted(r["decision"])
+    # without the option the same pair is skipped
+    r = judge([0, 0, 0, 0.4, 0.04, 0, 0, 0], o0_y=o0, amplitude=0.04, settings=CHANGE)
+    assert r["decision"] == ab.SKIP_READING and not r["accepted"]

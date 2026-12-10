@@ -4,6 +4,7 @@
 - **元のファイル：** `system-identification/data_folder_files/00_options.md`（git で配る）。`~/CERN-Flight_Simulator-Data/` にあるのは写し。直すときは元を直して、もう一度写す（コマンドは `00_commands.md` の 1）。
 - **印の意味：** 【決】は本人が決めた値。印の無い値は提案で、計画書で決める。
 - **起動のコマンド：** `00_commands.md`。
+- **12/11 の方式【決：2026-12-10】：** SysID は「振った面の下流の BPM の読みの変化 \|ΔO\| の最大が 1 mm を超えたら、その振り幅で採用」。BBA は「S/N 3 以上の応答だけで R を作る」。ΔO ＝ (O₊ − O₋) ÷ 2（振る前から片側へ振ったときの変化）。
 
 ## 1. SysID 統合版（`SysID_corrector_and_mover_GUI.py`）
 
@@ -11,12 +12,14 @@
 |---|---|---|
 | インターフェース | `ATF2_Ext` | シミュレーションは `ATF2_Ext_RFT` |
 | BPM | 24 台（11/19 の 20 台に MPREIP・MQD20X・MQM12FF・MQM13FF を足す） | 20 台のままだと、QD2AFF・QF1FF・QD0FF のムーバーの下流に BPM が無く、判定できない |
-| Actuators | 全部。最初の試しは、埋もれた台だけ（2 節） | 「Load actuators」でファイルから選べる |
+| Actuators | 全部 | 「Load actuators」でファイルから選べる（2 節） |
 | Use response bounds | オン | |
-| S/N lower bound ／ Fraction of downstream | 1【決（暫定）：2026-12-08】／ 50% | S/N ＝ \|ΔO\| ÷ σ |
+| Accept when ／ Target max \|dO\| | max downstream \|dO\| ≥ target ／ 1 mm【決：2026-12-10】 | 起動時はこの設定。測定中に目標を変えられる |
+| S/N line, shown ／ Max raise (x), \|dO\| | 3 ／ ×10 | S/N は判定に使わず、図の線とログの数だけ（BBA と同じ 3）。S/N ＝ \|ΔO\| ÷ σ |
+| Keep the pair below the target (at the limit or the last attempt) | オフ（本人が決める。Claude はオンを勧める） | オフ：2 mm などの上限で 1 mm に届かない台はスキップ（R に列が無い）。オン：上限で撮った組と、最後の試行の組を残す。12/10 のシミュレーション（MQD4BFF の y −1.3 mm）では、オフで y の補正電磁石 13 台中 12 台がスキップ、オンで 72 面中 71 面が残った |
 | BPM reading limit ／ Margin | 2 mm【決】／ 0.8 | |
 | Corrector \|setting\| limit ／ Mover \|position\| limit | 5 A【決】／ 1000 µm【決】 | |
-| Max attempts ／ Max raise | 3 ／ ×3 | |
+| Max attempts ／ Max raise (x), S/N | 3 ／ ×3 | Max raise (x), S/N は前の方式（S/N at a share）だけで使う |
 | First amplitudes from | 前の SysID のフォルダ（例：11/20 の `ATF2_Ext_20261120_110726_KickerQM_Orbit`） | 台ごとの初めの振幅を、そのフォルダの応答と、当日の雑音と軌道から計算する |
 | Initial amplitudes file | 空 | 入れると、ファイルにある台は First amplitudes from より優先される |
 | Initial hkick ／ vkick | 計画書で決める | First amplitudes from に無い台に使われる。起動時は 0.01 が入っている。11/20 は 0.01 A のままで、補正電磁石 11 台の応答が雑音に埋もれた |
@@ -28,11 +31,11 @@
 | No beam：shot-to-shot ／ Noise median sigma ≤ | 5 ／ 0.2 mm | |
 | Retry actuators skipped earlier | オフ | |
 | BPM samples（1 状態のショット数） | 計画書で決める（11/19 は 10） | |
-| Data folder | 新しいフォルダ | 名前の最後に `_SN<下限>` が付く |
+| Data folder | 新しいフォルダ | 名前の最後に `_dO1mm` が付く（前の方式は `_SN<下限>`）。組ごとの各 BPM の読みと S/N は `bpm_readings.csv` |
 
-## 2. 最初の試し：応答が雑音に埋もれた台だけを振り直す
+## 2. 一部の台だけ測り直す（12/10 の昼の案：雑音に埋もれた台だけ）
 
-1 節との違いだけを書く。
+1 mm 方式は台ごとに振幅を上げるので、全部の台を 1 節で測れば要らない。一部の台だけ測り直すときに使う。1 節との違いだけを書く。
 
 | 欄 | 値 |
 |---|---|
@@ -60,3 +63,4 @@
 | Corrector max strength（H ／ V） | 計画書で決める（11/20 は H 0.46 A・V 0.74 A） | 上限と、列を割る値を兼ねる |
 | Mover max range | 1000 µm | |
 | Remove coupling ／ Subtract incoming jitter ／ Transmission threshold | 計画書で決める | |
+| R: only responses with S/N >= ／ sigma table | オン、3【決：2026-12-10】／ 空 | 空なら SysID が使った σ の表（記録か、フォルダの `bpm_noise_*.csv`）。11/20 のフォルダには表が無いので、`bpm-1450-1500.csv` を選ぶ。3 未満の要素は 0（使わない）。ログに列ごとの残った数、`combined_response_snr.csv` に全要素の S/N |

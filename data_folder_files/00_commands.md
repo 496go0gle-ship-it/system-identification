@@ -63,7 +63,21 @@ F=$DATA/ATF2_Ext_20261120_110726_KickerQM_Orbit; ls -d $F
 cd $REPOS/system-identification && $PY plot_sysid_responses.py $F
 ```
 
-## 5. 応答が雑音に埋もれた台だけを選ぶ
+## 4b. 1 mm 方式の結果を見る（12/11）
+
+採用・スキップの 1 台 1 行は、ターミナルのログの終わり（「Response bounds summary」）。組ごとの各 BPM の読みと S/N は `$F/bpm_readings.csv`。採用した組ごとに、振った面の下流の変化の最大と、S/N 3 以上の BPM の数を出す（BBA で残る要素の目安）。
+
+```bash
+cd $REPOS/system-identification && $PY bpm_readings_summary.py $F
+```
+
+使わなかった組も見るとき（判定の理由つき）。
+
+```bash
+cd $REPOS/system-identification && $PY bpm_readings_summary.py $F --all
+```
+
+## 5. 応答が雑音に埋もれた台だけを選ぶ（一部の台だけ測り直すとき）
 
 振った面の下流の BPM のうち、S/N 1 以上が半分に届かない台を選び、`$F/response_plots/low_snr_actuators.txt` に書く。画面に、台ごとの数と、振幅が何倍要るかが出る。
 
@@ -117,8 +131,18 @@ cd ~/flight-simulator-framework/system-identification && ../venv/bin/python pick
 cd ~/flight-simulator-framework/system-identification && ../venv/bin/python tests/sim_gui_launcher.py --actuators $F/response_plots/low_snr_actuators.txt --reference $F
 ```
 
-BBA の窓をシミュレーションで開く。
+BBA の窓をシミュレーションで開く（模型の雑音の無い R）。
 
 ```bash
 cd ~/flight-simulator-framework/system-identification && ../venv/bin/python tests/sim_bba_gui_launcher.py
+```
+
+12/11 の流れを通す：1 mm 方式で SysID を撮り（上の 1 つ目のコマンド。起動時から 1 mm 方式）、そのフォルダの S/N 3 以上の応答だけの R で BBA を開く。
+
+```bash
+F=$(ls -dt ~/CERN-Flight_Simulator-Data/SIM_*_dO1mm/ | head -1); echo $F
+```
+
+```bash
+cd ~/flight-simulator-framework/system-identification && ../venv/bin/python tests/sim_bba_gui_launcher.py --trajectory $F --misalign
 ```

@@ -154,6 +154,7 @@ class CombinedWorker(QMWorker):
 
     bounds_report = pyqtSignal(object)  # one dict per judged +/- pair (response bounds only)
     beam_lost = pyqtSignal(str)         # the run paused because there was no beam
+    state_report = pyqtSignal(object)   # the readings of each state as soon as it is taken (monitor, 2026-12-10)
 
     def __init__(self, *args, movers=(), mover_initial_um=(DEFAULT_MOVER_STEP_UM, DEFAULT_MOVER_STEP_UM),
                  mover_max_range_um=(DEFAULT_MOVER_RANGE_UM, DEFAULT_MOVER_RANGE_UM), corrector_unit="", bpm_unit="mm",
@@ -182,7 +183,7 @@ class CombinedWorker(QMWorker):
         self.reference = None  # ab.ReferenceResponse: first amplitudes from an earlier SysID
         self._sequence = list(sequence) if sequence is not None else self._read_sequence()
         self._baseline = None  # latest estimate of the orbit with nothing moved, {"x", "y"} in self.bpms order
-        self.outcomes = []     # (label, iteration, decision, reason, attempts, amplitude, n_ok, n_down)
+        self.outcomes = []     # (label, iteration, decision, reason, attempts, amplitude, n_ok, n_down, max |dO|)
 
     def _read_sequence(self):
         try:
@@ -190,8 +191,10 @@ class CombinedWorker(QMWorker):
         except Exception:
             return []
 
-    def set_live_bounds(self, snr_min=None, fraction_min=None):
+    def set_live_bounds(self, snr_min=None, fraction_min=None, change_min=None):
         """Called from the window while the run goes on; used from the next judged pair."""
+        if change_min is not None:
+            self._live["change_min"] = float(change_min)
         if snr_min is not None:
             self._live["snr_min"] = float(snr_min)
         if fraction_min is not None:
@@ -342,10 +345,13 @@ class CombinedWorker(QMWorker):
               f"{self.Niter} iteration(s), {pending} excitation(s) to measure")
         if self.bounds is not None:
             s = self.bounds
-            print(f"Response bounds: S/N >= {s.snr_min:g} at {s.fraction_min:.0%} of the downstream BPMs; "
+            rule = (f"accept when the largest downstream |dO| >= {s.change_min:g} {self.bpm_unit} (S/N {s.snr_min:g} "
+                    f"only drawn and counted), raise <= x{s.change_max_raise:g}" if s.criterion == ab.CRITERION_CHANGE
+                    else f"S/N >= {s.snr_min:g} at {s.fraction_min:.0%} of the downstream BPMs")
+            print(f"Response bounds: {rule}; "
                   f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
                   f"|corrector| <= {s.corrector_limit:g} {self.corrector_unit}, |mover| <= {s.mover_limit_um:g} um; "
-                  f"{s.max_attempts} attempt(s), raise <= x{s.max_raise:g}")
+                  f"{s.max_attempts} attempt(s)" + ("" if s.criterion == ab.CRITERION_CHANGE else f", raise <= x{s.max_raise:g}"))
             if not self._ict_available():
                 self.running = False
                 return
@@ -666,7 +672,7 @@ class CombinedWorker(QMWorker):
                   f"(tick 'Retry actuators skipped earlier' to measure it)")
             self._finish_actuator(label, iteration, earlier, measured_now=False)
             return
-        if earlier and earlier.get("final") and earlier.get("decision") == ab.ACCEPT and complete:
+        if earlier and earlier.get("final") and ab.is_accepted(earlier.get("decision")) and complete:
             # kept as it was judged then (amplitude, attempts, lower bound of that run); not judged again
             print(f"{label}: accepted in an earlier run ({earlier.get('reason', '')}); the pair in the folder is kept")
             if earlier.get("amplitude"):
@@ -720,7 +726,7 @@ class CombinedWorker(QMWorker):
                         "reason": f"{attempt} attempt(s); last: {last.get('decision', '-')} ({last.get('reason', '')})",
                         "attempts": attempt, "amplitude": float(last.get("amplitude", amplitude)),
                         "next_amplitude": amplitude, "n_ok": last.get("n_ok"), "n_downstream": last.get("n_downstream"),
-                        "final": True}
+                        "max_change": last.get("max_change"), "final": True}
                 print(f"{label}: {info['decision']} - {info['reason']}")
                 self._set_decision(label, iteration, info)
                 self._finish_actuator(label, iteration, info, measured_now=True)
@@ -754,6 +760,8 @@ class CombinedWorker(QMWorker):
                     state.save(filename=files[sign])
                     states[sign] = state
                     measured = True
+                    self._report_state(label, sign, attempt + 1, settings, amplitude, unit, planes, upstream, own,
+                                       state, states)
             except BeamLost as lost:
                 self._restore_after(label, moved, restore)
                 moved = False
@@ -804,16 +812,24 @@ class CombinedWorker(QMWorker):
                 continue
 
             plus, minus = ab.state_orbit(states["+"], self.bpms), ab.state_orbit(states["-"], self.bpms)
+            orbit_before = dict(self._baseline) if self._baseline is not None else None  # orbit with nothing moved
             shots = {"+": ab.state_shots(states["+"], self.bpms), "-": ab.state_shots(states["-"], self.bpms)}
             result = ab.evaluate_pair(names=self.bpms, plus=plus, minus=minus, sigma_x=sigma_x, sigma_y=sigma_y,
                                       upstream=upstream, downstream=downstream, own=own, planes=planes,
-                                      amplitude=amplitude, hw_room=room, settings=settings, shots=shots)
+                                      amplitude=amplitude, hw_room=room, settings=settings, shots=shots,
+                                      last_attempt=attempt >= settings.max_attempts)
             if result["decision"] not in (ab.RETRY_JUMP, ab.RETRY_BEAM):
                 # orbit with nothing moved for the next probe; never from a pair with a jump or without beam
                 self._baseline = {p: (np.asarray(plus[p]) + np.asarray(minus[p])) / 2.0 for p in "xy"}
             view = ab.record_view(result)
             view.update(attempt=attempt, unit=unit, measured_now=measured)
-            self._report_bounds(label, attempt, settings, result, unit)
+            self._report_bounds(label, attempt, settings, result, unit, plus=plus, minus=minus, before=orbit_before)
+            try:  # each BPM's readings and S/N of this pair (kept also for pairs that are not used)
+                ab.append_bpm_table(os.path.join(self.output_dir, ab.BPM_TABLE), result, label=label,
+                                    iteration=iteration, attempt=attempt, unit=unit, bpm_unit=self.bpm_unit,
+                                    plus=plus, minus=minus, before=orbit_before)
+            except Exception as exc:
+                print(f"  WARNING: {ab.BPM_TABLE} not written ({exc})")
             if measured:
                 self._record_pair(name, axis, iteration, amplitude, unit, states["+"], states["-"], planes,
                                   result["next_amplitude"], bounds=view)
@@ -821,8 +837,10 @@ class CombinedWorker(QMWorker):
                 print(f"  {label}: the first shot of a state is far from the others (the orbit before the change?)")
 
             if result["accepted"]:
-                info = {"decision": ab.ACCEPT, "reason": result["reason"], "attempts": attempt, "amplitude": amplitude,
-                        "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"), "final": True}
+                info = {"decision": result["decision"], "reason": result["reason"], "attempts": attempt, "amplitude": amplitude,
+                        "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"),
+                        "max_change": result.get("max_change"), "max_change_at": result.get("max_change_at"),
+                        "final": True}
                 self._set_amplitude(index, axis, name, amplitude)
                 self._set_decision(label, iteration, info)
                 self._finish_actuator(label, iteration, info, measured_now=measured)
@@ -831,6 +849,7 @@ class CombinedWorker(QMWorker):
             if result["skipped"]:
                 info = {"decision": result["decision"], "reason": result["reason"], "attempts": attempt,
                         "amplitude": amplitude, "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"),
+                        "max_change": result.get("max_change"), "max_change_at": result.get("max_change_at"),
                         "limiting_bpm": result.get("limiting_bpm"), "final": True}
                 self._set_decision(label, iteration, info)
                 self._finish_actuator(label, iteration, info, measured_now=measured)
@@ -907,12 +926,14 @@ class CombinedWorker(QMWorker):
             self.vkicks[index] = amplitude
         self._save_kicks(self.hkicks, self.vkicks)
 
-    def _report_bounds(self, label, attempt, settings, result, unit):
+    def _report_bounds(self, label, attempt, settings, result, unit, plus=None, minus=None, before=None):
         """One line per judged pair in the log, and the monitor plot in the window."""
         frac = result.get("fraction")
         up = result.get("upstream_median_snr")
         top = result.get("max_reading") or {}
-        print(f"  {label} try {attempt}: {result['decision']} - {result['reason']} | downstream "
+        change = (f" | max |dO| {result['max_change']:.3g} {self.bpm_unit} at {result.get('max_change_at')}"
+                  if result.get("max_change") is not None else "")
+        print(f"  {label} try {attempt}: {result['decision']} - {result['reason']}{change} | downstream "
               f"{result.get('n_ok')}/{result.get('n_downstream')} at S/N >= {settings.snr_min:g}"
               + (f" ({frac:.0%})" if frac is not None else "")
               + (f", median S/N {result['median_snr']:.2f}" if result.get("median_snr") is not None else "")
@@ -927,12 +948,28 @@ class CombinedWorker(QMWorker):
         info.update(label=label, attempt=attempt, max_attempts=settings.max_attempts, amplitude=result["amplitude"],
                     unit=unit, snr_min=settings.snr_min, fraction_min=settings.fraction_min,
                     reading_limit=settings.reading_limit, sigma_x=self.noise.sigma(self.bpms, "x"),
-                    sigma_y=self.noise.sigma(self.bpms, "y"), bpm_unit=self.bpm_unit)
+                    sigma_y=self.noise.sigma(self.bpms, "y"), bpm_unit=self.bpm_unit, criterion=settings.criterion,
+                    change_min=settings.change_min, max_change=result.get("max_change"),
+                    max_change_at=result.get("max_change_at"), plus=plus, minus=minus, before=before)
         self.bounds_report.emit(info)
+
+    def _report_state(self, label, sign, attempt, settings, amplitude, unit, planes, upstream, own, state, states):
+        """The readings of one state for the monitor, as soon as it is taken (the pair is judged after '-')."""
+        try:
+            orbits = {key: ab.state_orbit(value, self.bpms) for key, value in states.items()}
+        except Exception:
+            return
+        self.state_report.emit({
+            "label": label, "sign": sign, "attempt": attempt, "max_attempts": settings.max_attempts,
+            "amplitude": amplitude, "unit": unit, "planes": list(planes), "names": [str(n) for n in self.bpms],
+            "upstream": np.asarray(upstream, bool), "own": np.asarray(own, bool), "bpm_unit": self.bpm_unit,
+            "reading_limit": settings.reading_limit, "criterion": settings.criterion, "change_min": settings.change_min,
+            "snr_min": settings.snr_min, "plus": orbits.get("+"), "minus": orbits.get("-"),
+            "before": dict(self._baseline) if self._baseline is not None else None, "partial": True})
 
     def _finish_actuator(self, label, iteration, info, measured_now):
         self.outcomes.append((label, iteration, info.get("decision"), info.get("reason", ""), info.get("attempts", 0),
-                              info.get("amplitude"), info.get("n_ok"), info.get("n_downstream")))
+                              info.get("amplitude"), info.get("n_ok"), info.get("n_downstream"), info.get("max_change")))
         self.progress_value += 1
         self.progress.emit(int(min(self.progress_value / max(self._total_steps, 1), 1.0) * 100))
         if measured_now:
@@ -942,12 +979,13 @@ class CombinedWorker(QMWorker):
         if not self.outcomes:
             return
         print("Response bounds summary (one line per actuator):")
-        for label, iteration, decision, reason, attempts, amplitude, n_ok, n_down in self.outcomes:
+        for label, iteration, decision, reason, attempts, amplitude, n_ok, n_down, change in self.outcomes:
             counts = f"{n_ok}/{n_down}" if n_down else "-"
             amp = f"{amplitude:.5g}" if isinstance(amplitude, (int, float)) else "-"
+            biggest = f"{change:.3g}" if isinstance(change, (int, float)) else "-"
             print(f"  {label:<12} it {iteration}  {decision:<38} tries {attempts}  amplitude {amp:<10} "
-                  f"downstream ok {counts:<7} {reason}")
-        accepted = sum(1 for o in self.outcomes if o[2] == ab.ACCEPT)
+                  f"max |dO| {biggest:<7} downstream S/N ok {counts:<7} {reason}")
+        accepted = sum(1 for o in self.outcomes if ab.is_accepted(o[2]))
         print(f"  {accepted} of {len(self.outcomes)} accepted; rejected pairs are in {ab.REJECTED_FOLDER}/ (not used for R)")
 
     # --- correctors (same procedure as SysID_GUI.Worker) --------------------------------
@@ -1122,6 +1160,7 @@ class MainWindow(CorrectorSysIDWindow):
         worker.record = self._begin_record(correctors=list(args[2]), bpms=list(args[3]), niter=args[10], folder=args[11],
                                            initial_amplitudes=worker.initial_amplitudes_used)
         worker.bounds_report.connect(self._on_bounds_report)
+        worker.state_report.connect(self._on_state_report)
         worker.beam_lost.connect(self._on_beam_lost)
         return worker
 
@@ -1265,7 +1304,7 @@ class MainWindow(CorrectorSysIDWindow):
         decisions = record.get("decisions") or {}
         if decisions:
             final = [d for d in decisions.values() if d.get("final")]
-            accepted = sum(1 for d in final if d.get("decision") == ab.ACCEPT)
+            accepted = sum(1 for d in final if ab.is_accepted(d.get("decision")))
             skipped = [key.split("#")[0] for key, d in decisions.items()
                        if d.get("final") and str(d.get("decision", "")).startswith("skipped")]
             open_ = [key.split("#")[0] for key, d in decisions.items() if not d.get("final")]
@@ -1374,6 +1413,30 @@ class MainWindow(CorrectorSysIDWindow):
         self.bounds_checkbox.setToolTip("Off: the earlier automatic adjustment to the target orbit excursion.\n"
                                         "On: each actuator is taken in attempts, judged by the S/N of the downstream "
                                         "BPMs and the limits (corrector-mover-bba-notes/sysid-requirements-review-1209.md).")
+        self.criterion_combo = QComboBox()
+        self.criterion_combo.addItem("max downstream |dO| >= target", ab.CRITERION_CHANGE)
+        self.criterion_combo.addItem("S/N at a share of downstream", ab.CRITERION_SNR)
+        self.criterion_combo.setToolTip(
+            "How a pair is accepted.\n"
+            "max downstream |dO| (from 12/11): the largest |dO| = |O+ - O-| / 2 (the change from the setting before to "
+            "one side) over the downstream BPMs in the plane the actuator moves (BPMs with a noise value; not the "
+            "mover's own BPM) reaches the target. Below it the amplitude is raised in proportion. The S/N value is "
+            "then only drawn and counted: the BBA keeps the responses at S/N >= 3.\n"
+            "S/N at a share (12/9): the share of those BPMs at S/N >= the lower bound. To be looked at again later.")
+        unit_um = ab.UNIT_PER_UM.get(str(self.bpm_unit), 1e-3)
+        self.change_min_spinbox = spin(1000.0 * unit_um, 1e-6, 1e6, 0.1 * 1000.0 * unit_um, 3,
+                                       f"Target of the largest downstream |dO| [{self.bpm_unit}] (1 mm). Can be changed "
+                                       "while running: used from the next pair.")
+        self.change_max_raise_spinbox = spin(d.change_max_raise, 1.1, 1000.0, 1.0, 1,
+                                             "Largest factor from one attempt to the next with the |dO| target.")
+        self.keep_at_limit_checkbox = QCheckBox("Keep the pair below the target (at the limit or the last attempt)")
+        self.keep_at_limit_checkbox.setChecked(d.keep_at_limit)
+        self.keep_at_limit_checkbox.setToolTip(
+            "With the |dO| target only. Off: an actuator whose target needs more than the reading limit (2 mm) or the "
+            "hardware limit allows is skipped (no column in R). On: the pair is taken at the largest amplitude the limit "
+            "allows and kept ('accepted: below the target, kept'), as is a pair below the target at the last attempt; "
+            "the BBA then keeps its responses at S/N >= 3.")
+        self.snr_label = QLabel("S/N lower bound (live)")
         self.snr_min_spinbox = spin(d.snr_min, 0.1, 1000.0, 0.5, 2,
                                     "Lower bound S/N = |dO| / sigma per BPM. Can be changed while running: used from the next pair.")
         self.fraction_spinbox = spin(100 * d.fraction_min, 1.0, 100.0, 10.0, 0,
@@ -1450,13 +1513,16 @@ class MainWindow(CorrectorSysIDWindow):
         reference_layout.addWidget(self.reference_folder_input, 1)
         reference_layout.addWidget(self.reference_folder_button)
 
+        self.max_raise_label = QLabel("Max raise (x), S/N")
         rows = (
-            (self.bounds_checkbox, None, "S/N lower bound (live)", self.snr_min_spinbox,
-             "Fraction of downstream [%] (live)", self.fraction_spinbox),
+            (self.bounds_checkbox, None, "Accept when", self.criterion_combo,
+             f"Target max |dO| [{self.bpm_unit}] (live)", self.change_min_spinbox),
+            (self.snr_label, self.snr_min_spinbox, "Fraction of downstream [%] (live)", self.fraction_spinbox,
+             "Max raise (x), |dO|", self.change_max_raise_spinbox),
             (QLabel(f"BPM reading limit [{self.bpm_unit}]"), self.reading_limit_spinbox, "Margin", self.margin_spinbox,
              "Max attempts", self.max_attempts_spinbox),
             (QLabel(f"Corrector |setting| limit [{self.corrs_unit}]"), self.corrector_limit_spinbox,
-             "Mover |position| limit [um]", self.mover_limit_spinbox, "Max raise (x)", self.max_raise_spinbox),
+             "Mover |position| limit [um]", self.mover_limit_spinbox, self.max_raise_label, self.max_raise_spinbox),
             (QLabel("Jump: upstream median S/N >"), self.jump_upstream_spinbox, "Jump: shot off by [sigma]",
              self.jump_sigma_spinbox, "Beam: BPMs reading [%]", self.beam_fraction_spinbox),
         )
@@ -1477,6 +1543,7 @@ class MainWindow(CorrectorSysIDWindow):
         grid.addWidget(QLabel("then take again before pausing"), len(rows) + 1, 4)
         grid.addWidget(self.beam_retakes_spinbox, len(rows) + 1, 5)
         grid.addWidget(self.retry_skipped_checkbox, len(rows) + 2, 0, 1, 2)
+        grid.addWidget(self.keep_at_limit_checkbox, len(rows) + 4, 0, 1, 3)
         grid.addWidget(self.ict_checkbox, len(rows) + 2, 2)
         ict_box = QWidget()
         ict_layout = QHBoxLayout(ict_box)
@@ -1495,11 +1562,37 @@ class MainWindow(CorrectorSysIDWindow):
 
         self.snr_min_spinbox.valueChanged.connect(self._live_bounds_changed)
         self.fraction_spinbox.valueChanged.connect(self._live_bounds_changed)
+        self.change_min_spinbox.valueChanged.connect(self._live_bounds_changed)
         self.bounds_checkbox.toggled.connect(self._refresh_bounds_enabled)
+        self.criterion_combo.currentIndexChanged.connect(self._criterion_changed)
         self.bounds_group = box
         options = self.options_grid
         options.addWidget(box, options.rowCount(), 0, 1, max(options.columnCount(), 1))
+        self._criterion_changed()
         self._refresh_bounds_enabled()
+
+    # S/N drawn with the |dO| target: the BBA keeps the responses at S/N >= 3 (2026-12-10)
+    SNR_LINE_CHANGE = 3.0
+
+    def _criterion(self):
+        return self.criterion_combo.currentData() or ab.CRITERION_CHANGE
+
+    def _criterion_changed(self, *_):
+        """With the |dO| target the S/N value is a line in the monitor (default 3, as the BBA cut), with the S/N
+        criterion it is the lower bound (default 1). The value is swapped only while it is still the other default."""
+        change = self._criterion() == ab.CRITERION_CHANGE
+        self.snr_label.setText("S/N line, shown (live)" if change else "S/N lower bound (live)")
+        value = self.snr_min_spinbox.value()
+        if change and abs(value - ab.BoundsSettings.snr_min) < 1e-9:
+            self.snr_min_spinbox.setValue(self.SNR_LINE_CHANGE)
+        elif not change and abs(value - self.SNR_LINE_CHANGE) < 1e-9:
+            self.snr_min_spinbox.setValue(ab.BoundsSettings.snr_min)
+        if self.bounds_checkbox.isChecked():
+            for widget, on in ((self.change_min_spinbox, change), (self.change_max_raise_spinbox, change),
+                               (self.keep_at_limit_checkbox, change),
+                               (self.fraction_spinbox, not change), (self.max_raise_spinbox, not change),
+                               (self.max_raise_label, not change)):
+                widget.setEnabled(on)
 
     # the controls of the earlier method that the bounds do not use: the auto-adjust factor (clip 0.8 ... 2.0, one step
     # x0.84 ... x1.80) and the target orbit excursion. With the bounds the amplitude comes from the S/N lower bound and
@@ -1513,6 +1606,8 @@ class MainWindow(CorrectorSysIDWindow):
         for widget in self.bounds_group.findChildren(QWidget):
             if widget is not self.bounds_checkbox:
                 widget.setEnabled(on)
+        if on and hasattr(self, "criterion_combo"):
+            self._criterion_changed()
         for name in self.EARLIER_METHOD_CONTROLS:
             widget = getattr(self, name, None)
             if widget is not None:
@@ -1542,11 +1637,16 @@ class MainWindow(CorrectorSysIDWindow):
 
     def _live_bounds_changed(self, *_):
         snr_min, fraction = self.snr_min_spinbox.value(), self.fraction_spinbox.value() / 100.0
+        change = self.change_min_spinbox.value()
         worker = self.worker
         if worker is not None and getattr(worker, "bounds", None) is not None:
-            worker.set_live_bounds(snr_min=snr_min, fraction_min=fraction)
-            print(f"Lower bound changed while running: S/N >= {snr_min:g} at {fraction:.0%} of the downstream BPMs "
-                  f"(used from the next pair)")
+            worker.set_live_bounds(snr_min=snr_min, fraction_min=fraction, change_min=change)
+            if worker.bounds.criterion == ab.CRITERION_CHANGE:
+                print(f"Changed while running: target max |dO| {change:g} {self.bpm_unit}, S/N line {snr_min:g} "
+                      f"(used from the next pair)")
+            else:
+                print(f"Lower bound changed while running: S/N >= {snr_min:g} at {fraction:.0%} of the downstream BPMs "
+                      f"(used from the next pair)")
 
     def _read_bounds_settings(self):
         """BoundsSettings from the controls, or None when the bounds are off; False (after a message) if unusable."""
@@ -1571,6 +1671,8 @@ class MainWindow(CorrectorSysIDWindow):
             QMessageBox.critical(self, "No beam: ICT", "Give the name of the charge monitor, or untick 'No beam: ICT'.")
             return False
         self._bounds_settings = ab.BoundsSettings(
+            criterion=self._criterion(), change_min=self.change_min_spinbox.value(),
+            change_max_raise=self.change_max_raise_spinbox.value(), keep_at_limit=self.keep_at_limit_checkbox.isChecked(),
             snr_min=self.snr_min_spinbox.value(), fraction_min=self.fraction_spinbox.value() / 100.0,
             reading_limit=self.reading_limit_spinbox.value(), margin=self.margin_spinbox.value(),
             corrector_limit=self.corrector_limit_spinbox.value(), mover_limit_um=self.mover_limit_spinbox.value(),
@@ -1596,16 +1698,24 @@ class MainWindow(CorrectorSysIDWindow):
         folder = os.path.expanduser(os.path.expandvars(text)).rstrip(os.sep)
         if os.path.isdir(folder) and os.listdir(folder):
             return
-        tagged = re.sub(r"_SN[0-9.]+$", "", folder) + f"_SN{self._bounds_settings.snr_min:g}"
+        s = self._bounds_settings
+        tag = f"_dO{s.change_min:g}{self.bpm_unit}" if s.criterion == ab.CRITERION_CHANGE else f"_SN{s.snr_min:g}"
+        tagged = re.sub(r"_(SN[0-9.]+|dO[0-9.]+[a-z]*)$", "", folder) + tag
         if tagged != folder:
             self.working_directory_input.setText(tagged)
-            print(f"Data folder: {tagged} (S/N lower bound at START in the name)")
+            print(f"Data folder: {tagged} (acceptance at START in the name)")
 
     def _restore_bounds_controls(self, settings, noise_file, reference_folder=None):
         self.bounds_checkbox.setChecked(settings is not None)
         if not settings:
             return
+        # a record from before 2026-12-10 has no criterion: it was the S/N one
+        index = self.criterion_combo.findData(settings.get("criterion") or ab.CRITERION_SNR)
+        if index >= 0:
+            self.criterion_combo.setCurrentIndex(index)
         for widget, key, scale in ((self.snr_min_spinbox, "snr_min", 1), (self.fraction_spinbox, "fraction_min", 100),
+                                   (self.change_min_spinbox, "change_min", 1),
+                                   (self.change_max_raise_spinbox, "change_max_raise", 1),
                                    (self.reading_limit_spinbox, "reading_limit", 1), (self.margin_spinbox, "margin", 1),
                                    (self.corrector_limit_spinbox, "corrector_limit", 1),
                                    (self.mover_limit_spinbox, "mover_limit_um", 1),
@@ -1621,6 +1731,7 @@ class MainWindow(CorrectorSysIDWindow):
                 value = settings[key] * scale
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
         self.retry_skipped_checkbox.setChecked(bool(settings.get("retry_skipped")))
+        self.keep_at_limit_checkbox.setChecked(bool(settings.get("keep_at_limit")))
         self.noise_end_checkbox.setChecked(bool(settings.get("noise_at_end")))
         self.ict_checkbox.setChecked(bool(settings.get("ict_check")))
         if settings.get("ict_name"):
@@ -1635,6 +1746,10 @@ class MainWindow(CorrectorSysIDWindow):
                             f"{reason}\n\nNothing was saved for this state and the actuator is back at its value.\n"
                             "Press RESUME when the beam is back: the same pair is taken again from '+'.\n"
                             "Or press STOP, and START later on the same folder to continue from here.")
+
+    def _on_state_report(self, info):
+        """One state was taken: draw its readings at once (the pair is judged after '-')."""
+        self._on_bounds_report(info)
 
     def _on_bounds_report(self, info):
         self._last_bounds_info = info
@@ -1702,53 +1817,101 @@ class MainWindow(CorrectorSysIDWindow):
         self.sysid_plot_popup.activateWindow()
 
     def _draw_bounds_plot(self, plot, info):
-        """Top: signed S/N = dO / sigma per BPM (x, y), the lower bound and the upstream side shaded.
-        Bottom: the largest |reading| of the + and - states per BPM and the reading limit."""
+        """Monitor of one actuator, linear axes, one bar or point per BPM (2026-12-10):
+        1. dO = (O+ - O-) / 2 [BPM unit] (x and y; the plane the actuator moves in full colour) and the |dO| target;
+        2. signed S/N = dO / sigma, with the S/N line (the BBA keeps S/N >= 3) or the S/N lower bound;
+        3. the readings themselves in the plane the actuator moves: the orbit before (nothing moved), '+' and '-',
+           and the reading limit. Drawn when '+' is taken (only 3 then), and again when the pair is judged.
+        The upstream BPMs are shaded (their response should be 0); the dashed line is the actuator."""
         names = [str(n) for n in info["names"]]
         n = len(names)
         idx = np.arange(n)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            signed = {"x": np.asarray(info["d_o"]["x"], float) / np.asarray(info["sigma_x"], float),
-                      "y": np.asarray(info["d_o"]["y"], float) / np.asarray(info["sigma_y"], float)}
+        unit = info["bpm_unit"]
+        partial = bool(info.get("partial"))
+        change_mode = info.get("criterion") == ab.CRITERION_CHANGE
         figure = plot.figure
         figure.clear()
-        top, bottom = figure.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": (2, 1)})
-        plot.axes = top
+        ax_change, ax_snr, ax_read = figure.subplots(3, 1, sharex=True, gridspec_kw={"height_ratios": (1, 1, 1.2)})
+        plot.axes = ax_change
         width = 0.4
         device = self._device_position_on_bpm_axis(info["label"].split(":")[0], names)
         upstream = np.asarray(info["upstream"], bool)
-        if np.any(upstream):
-            top.axvspan(-0.5, max(np.nonzero(upstream)[0]) + 0.5, color="0.5", alpha=0.15, lw=0, label="upstream (should be 0)")
-        for offset, plane, color in ((-width / 2, "x", "C0"), (width / 2, "y", "C1")):
-            values = np.nan_to_num(signed[plane], nan=0.0)
-            moved = plane in info["planes"]
-            top.bar(idx + offset, values, width, color=color, alpha=1.0 if moved else 0.35,
-                    label=f"{plane}" + (" (judged)" if moved else ""))
-            reading = np.nan_to_num(np.asarray(info["reading"][plane], float), nan=0.0)
-            bottom.bar(idx + offset, reading, width, color=color, alpha=1.0 if moved else 0.6, label=plane)
-        for sign in (1, -1):
-            top.axhline(sign * info["snr_min"], color="C3", lw=1.2, ls="-")
-        # linear S/N axis (2026-12-10; it was symlog)
-        top.axvline(device, ls="--", lw=1.5, color="purple")
-        top.legend(loc="upper left", fontsize=7, ncol=3, framealpha=0.6)
-        top.grid(color="#EEEEEE")
+        for axes in (ax_change, ax_snr, ax_read):
+            if np.any(upstream):
+                axes.axvspan(-0.5, max(np.nonzero(upstream)[0]) + 0.5, color="0.5", alpha=0.15, lw=0)
+            axes.axvline(device, ls="--", lw=1.2, color="purple")
+            axes.grid(color="#EEEEEE")
+            axes.axhline(0.0, color="0.3", lw=0.6)
+        planes = list(info["planes"])
+
+        if partial:
+            for axes in (ax_change, ax_snr):
+                axes.text(0.5, 0.5, f"'{info['sign']}' taken; dO and S/N when '-' is taken and the pair is judged",
+                          transform=axes.transAxes, ha="center", va="center", fontsize=8, color="0.4")
+            title = (f"{info['label']}  try {info['attempt']}/{info['max_attempts']}  +/-{info['amplitude']:.4g} "
+                     f"{info['unit']}  ->  '{info['sign']}' taken")
+        else:
+            d_o = {p: np.asarray(info["d_o"][p], float) for p in "xy"}
+            with np.errstate(divide="ignore", invalid="ignore"):
+                signed = {"x": d_o["x"] / np.asarray(info["sigma_x"], float), "y": d_o["y"] / np.asarray(info["sigma_y"], float)}
+            for offset, plane, color in ((-width / 2, "x", "C0"), (width / 2, "y", "C1")):
+                moved = plane in planes
+                ax_change.bar(idx + offset, np.nan_to_num(d_o[plane], nan=0.0), width, color=color,
+                              alpha=1.0 if moved else 0.35, label=f"{plane}" + (" (moved)" if moved else ""))
+                ax_snr.bar(idx + offset, np.nan_to_num(signed[plane], nan=0.0), width, color=color,
+                           alpha=1.0 if moved else 0.35)
+            if change_mode:
+                for sign in (1, -1):
+                    ax_change.axhline(sign * info["change_min"], color="C3", lw=1.2)
+                ax_change.text(-0.45, -info["change_min"], f"target |dO| {info['change_min']:g} {unit}", color="C3",
+                               va="bottom", ha="left", fontsize=7)
+            if info.get("max_change") is not None and info.get("max_change_at"):
+                at = str(info["max_change_at"]).split(":")[0]
+                if at in names:
+                    ax_change.plot([names.index(at)], [d_o[str(info["max_change_at"]).split(":")[-1]][names.index(at)]],
+                                   "*", ms=10, color="C3", mec="k", mew=0.5, zorder=4)
+            for sign in (1, -1):
+                ax_snr.axhline(sign * info["snr_min"], color="C3", lw=1.0, ls=(0, (4, 3)))
+            ax_snr.text(n - 0.5, info["snr_min"], f" S/N {info['snr_min']:g}" + (" (BBA)" if change_mode else " (lower bound)"),
+                        color="C3", va="bottom", ha="right", fontsize=7)
+            ax_change.legend(loc="upper left", fontsize=7, ncol=2, framealpha=0.6)
+            if change_mode:
+                biggest = info.get("max_change")
+                result = (f"max |dO| {biggest:.3g} {unit} at {info.get('max_change_at')}" if biggest is not None
+                          else "no downstream BPM")
+            else:
+                result = (f"{info.get('n_ok')}/{info.get('n_downstream')} downstream {'/'.join(planes)} at S/N >= "
+                          f"{info['snr_min']:g}" if info.get("n_downstream") else "no downstream count")
+            title = (f"{info['label']}  try {info['attempt']}/{info['max_attempts']}  +/-{info['amplitude']:.4g} "
+                     f"{info['unit']}  ->  {info['decision']}  ({result})")
+
+        # the readings in the moved plane: before, '+', '-'
         limit = info["reading_limit"]
-        bottom.axhline(limit, color="C3", lw=1.2)
-        bottom.text(n - 0.5, limit, f" limit {limit:g} {info['bpm_unit']}", color="C3", va="bottom", ha="right", fontsize=8)
-        bottom.axvline(device, ls="--", lw=1.5, color="purple")
-        bottom.set_xticks(idx)
-        bottom.set_xticklabels(names, rotation=90, fontsize=8)
-        bottom.grid(color="#EEEEEE")
-        plane_text = "/".join(info["planes"])
-        counts = f"{info.get('n_ok')}/{info.get('n_downstream')} downstream {plane_text} at S/N >= {info['snr_min']:g}" \
-            if info.get("n_downstream") else "no downstream count"
-        top.tick_params(labelbottom=False)
-        top.set_title(f"{info['label']}  try {info['attempt']}/{info['max_attempts']}  +/-{info['amplitude']:.4g} {info['unit']}"
-                      f"  ->  {info['decision']}  ({counts})", fontsize=9)
-        top.text(0.995, 0.97, f"+/-{info['amplitude']:.4g} {info['unit']}", transform=top.transAxes, ha="right", va="top",
-                 fontsize=11, fontweight="bold", bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "0.6", "alpha": 0.9})
-        top.set_ylabel("S/N", fontsize=8)
-        bottom.set_ylabel(f"|reading| [{info['bpm_unit']}]", fontsize=8)
+        for plane in planes:
+            before = info.get("before")
+            if before is not None:
+                ax_read.plot(idx, np.asarray(before[plane], float), "-", color="0.45", lw=1.2, marker=".", ms=4,
+                             label=f"{plane} before")
+            for key, marker, color in (("plus", "^", "C3"), ("minus", "v", "C2")):
+                orbit = info.get(key)
+                if orbit is not None:
+                    ax_read.plot(idx, np.asarray(orbit[plane], float), marker, color=color, ms=5, ls="none",
+                                 label=f"{plane} {'+' if key == 'plus' else '-'}")
+        for sign in (1, -1):
+            ax_read.axhline(sign * limit, color="C3", lw=1.0)
+        ax_read.text(n - 0.5, limit, f" limit {limit:g} {unit}", color="C3", va="top", ha="right", fontsize=7)
+        ax_read.legend(loc="lower left", fontsize=7, ncol=3, framealpha=0.6)
+        ax_read.set_xticks(idx)
+        ax_read.set_xticklabels(names, rotation=90, fontsize=7)
+        for axes in (ax_change, ax_snr):
+            axes.tick_params(labelbottom=False)
+        ax_change.set_title(title, fontsize=9)
+        ax_change.text(0.995, 0.95, f"+/-{info['amplitude']:.4g} {info['unit']}", transform=ax_change.transAxes,
+                       ha="right", va="top", fontsize=10, fontweight="bold",
+                       bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "0.6", "alpha": 0.9})
+        ax_change.set_ylabel(f"dO [{unit}]", fontsize=8)
+        ax_snr.set_ylabel("S/N", fontsize=8)
+        ax_read.set_ylabel(f"reading {'/'.join(planes)} [{unit}]", fontsize=8)
         try:
             figure.tight_layout(pad=0.4, h_pad=0.2)
         except Exception:  # a very small window: keep the default layout

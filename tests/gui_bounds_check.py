@@ -101,14 +101,25 @@ def main(sim_folder, out_dir):
     window.ict_min_spinbox.setValue(ab.BoundsSettings().ict_min)
     new_folder = os.path.join(out_dir, "SIM_new_folder_Orbit")
     window.working_directory_input.setText(new_folder)
+    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_SNR))
     window.snr_min_spinbox.setValue(1.5)
     window._read_bounds_settings()
     renamed = window.working_directory_input.text()
     window.snr_min_spinbox.setValue(2.0)
     window._read_bounds_settings()
-    check("a new folder gets the S/N lower bound in its name", renamed == new_folder + "_SN1.5"
+    check("a new folder gets the S/N lower bound in its name (S/N method)", renamed == new_folder + "_SN1.5"
           and window.working_directory_input.text() == new_folder + "_SN2", f"{renamed} -> "
           f"{window.working_directory_input.text()}")
+    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_CHANGE))
+    window._read_bounds_settings()
+    check("... and the |dO| target with the 1 mm method (S/N line 3)",
+          window.working_directory_input.text() == new_folder + "_dO1mm" and window._bounds_settings.criterion ==
+          ab.CRITERION_CHANGE and window.snr_min_spinbox.value() == 2.0, window.working_directory_input.text())
+    window.snr_min_spinbox.setValue(1.0)
+    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_SNR))
+    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_CHANGE))
+    check("switching to the 1 mm method puts the S/N line at 3", window.snr_min_spinbox.value() == 3.0,
+          str(window.snr_min_spinbox.value()))
     window.working_directory_input.setText(sim_folder)
     window._read_bounds_settings()
     check("a folder with data keeps its name", window.working_directory_input.text() == sim_folder)

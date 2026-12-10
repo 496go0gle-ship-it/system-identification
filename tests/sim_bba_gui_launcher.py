@@ -26,6 +26,7 @@ Run from system-identification/:
     ../venv/bin/python tests/sim_bba_gui_launcher.py                    # model R, 11/20 actuators and BPMs
     ../venv/bin/python tests/sim_bba_gui_launcher.py --misalign         # start with the movers offset 100 um rms
     ../venv/bin/python tests/sim_bba_gui_launcher.py --trajectory DIR   # R from a SysID folder of the model
+                                                                        # (only S/N >= 3; --snr-cut 0 = all)
     ../venv/bin/python tests/sim_bba_gui_launcher.py --model-noise      # jitter 0.1 and 10 um instead of the table
     ../venv/bin/python tests/sim_bba_gui_launcher.py --selftest         # offscreen: one correction, then quit
 """
@@ -60,6 +61,10 @@ def parse():
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--model-noise", action="store_true", help="jitter 0.1 and 10 um at every BPM, no table")
     parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--snr-cut", type=float, default=None,
+                        help="keep only the responses with S/N >= this (default 3 with --trajectory; 0 = all; the "
+                             "model R is noise-free, so off there)")
+    parser.add_argument("--snr-noise", default="", help="sigma table for the S/N (default: the one the SysID used)")
     parser.add_argument("--session", default="", help="session folder (default ~/CERN-Flight_Simulator-Data/"
                                                       "BBA_KickerQM_ATF2_Ext_RFT_<time>_session_settings)")
     parser.add_argument("--selftest", action="store_true", help="offscreen: one correction with --iterations, then quit")
@@ -241,6 +246,12 @@ def main():
     w.max_vertical_current_spinbox.setValue(0.74 * A_TO_GM)
     w.mover_range_x_spinbox.setValue(1000.0)
     w.mover_range_y_spinbox.setValue(1000.0)
+    snr_cut = args.snr_cut if args.snr_cut is not None else (3.0 if args.trajectory else 0.0)
+    w.snr_cut_checkbox.setChecked(snr_cut > 0)
+    if snr_cut > 0:
+        w.snr_cut_spinbox.setValue(snr_cut)
+    w.snr_noise_input.setText(args.snr_noise)
+    print("R: " + (f"only responses with S/N >= {snr_cut:g}" if snr_cut > 0 else "all responses"))
     w.setWindowTitle(w.windowTitle() + "  [SIMULATION: RF-Track model]")
     selected_bpms = [str(w.bpms_list.item(i).data(Qt.ItemDataRole.UserRole))
                      for i in range(w.bpms_list.count()) if w.bpms_list.item(i).isSelected()]
@@ -261,11 +272,16 @@ def main():
         os.makedirs(session, exist_ok=True)
         quiet(itf.get_state().save, filename=os.path.join(session, "machine_status.pkl"))
         t0 = time.time()
-        with contextlib.redirect_stdout(io.StringIO()):
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
             w._begin_run_record()
             w._running = True
             w._start_combined_correction(silent=True)
             w._end_run_record("finished", "")
+        for line in captured.getvalue().splitlines():  # what the window logged about R
+            if any(key in line for key in ("S/N", "elements", "Combined matrix", "BPMs left out", "kept=",
+                                           "All responses")):
+                print("  " + line.strip())
         print(f"Selftest: {args.iterations} iteration(s) in {time.time() - t0:.0f} s\n" + orbit_text())
         return 0
 

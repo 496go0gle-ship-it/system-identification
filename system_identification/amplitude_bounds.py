@@ -13,10 +13,15 @@ One actuator (a corrector, or one plane of a quadrupole mover) is measured in at
     2. limit     no reading |O+/-_i| above the reading limit (2 mm) at a BPM that was inside it before
     3. jump      upstream BPMs (true response 0) must not move: median upstream S/N <= 0.5, and no shot whose
                  orbit is far (5 sigma) from the rest of its state at many BPMs
-    4. lower     accept when at least `fraction_min` of the downstream BPMs in the plane the actuator moves
-                 reach S/N >= snr_min (the mover's own BPM is not counted: it moves with the quadrupole)
+    4. lower     criterion "snr" (2026-12-09): accept when at least `fraction_min` of the downstream BPMs in the
+                 plane the actuator moves reach S/N >= snr_min (the mover's own BPM is not counted: it moves with
+                 the quadrupole).
+                 criterion "change" (2026-12-10, used from 12/11): accept when the largest |dO_i| over the same
+                 BPMs (downstream, moved plane, with a noise value, not the mover's own BPM) reaches change_min
+                 (1 mm). snr_min is then only drawn and counted (the BBA keeps the responses above it).
     5. raise     otherwise compute the amplitude that reaches the lower bound and take the next attempt with
                      A_next = min(A_need * raise_safety, A * max_raise, A_cap)
+                 ("change": change_safety and change_max_raise instead of raise_safety and max_raise)
                  where A_cap = min(A_up, A_hw):
                      A_up = margin * min_i (U - |O0_i|) / g_i,   g_i = |dO_i| / A,  O0_i = (O+_i + O-_i) / 2
                      A_hw = hardware limit - |setting before|   (both sides of +/- inside the limit)
@@ -35,6 +40,9 @@ run pauses (dips of the beam of a few shots are common).
 
 First amplitude (2026-12-09): with a reference SysID folder, the first attempt of each actuator starts from the
 amplitude that the reference response predicts for the lower bound, inside the upper bounds (start_amplitude).
+
+Every judged pair also adds one row per BPM and plane to bpm_readings.csv in the data folder (append_bpm_table):
+the orbit before, the + and - readings, dO, sigma and S/N, with the decision of the pair (2026-12-10).
 """
 
 import csv
@@ -53,6 +61,7 @@ UNIT_PER_UM = {"mm": 1e-3, "um": 1.0, "m": 1e-6}
 
 # Decisions written to the record and the log
 ACCEPT = "accepted"
+ACCEPT_AT_LIMIT = "accepted: below the target, kept"  # "change" with keep_at_limit (2026-12-10)
 RETRY_LOW = "retry: below the lower bound"
 RETRY_JUMP = "retry: jump"
 RETRY_LIMIT = "retry: reading above the limit"
@@ -62,12 +71,24 @@ SKIP_HARDWARE = "skipped: hardware limit"
 SKIP_ATTEMPTS = "skipped: attempts used up"
 SKIP_NO_DOWNSTREAM = "skipped: no downstream BPM with a noise value"
 
+CRITERION_SNR = "snr"        # share of the downstream BPMs at S/N >= snr_min (2026-12-09)
+CRITERION_CHANGE = "change"  # largest downstream |dO| >= change_min (2026-12-10, used from 12/11)
+BPM_TABLE = "bpm_readings.csv"  # one row per BPM and plane for every judged pair (append_bpm_table)
+
 
 @dataclass
 class BoundsSettings:
     """Every number the bounded SysID uses. snr_min and fraction_min may be changed while it runs."""
-    snr_min: float = 1.0              # lower bound, S/N per BPM
-    fraction_min: float = 0.5         # share of the downstream BPMs that must reach snr_min
+    criterion: str = CRITERION_SNR    # "snr" or "change" (the window starts with "change", 2026-12-10)
+    snr_min: float = 1.0              # lower bound, S/N per BPM ("change": only drawn and counted)
+    fraction_min: float = 0.5         # share of the downstream BPMs that must reach snr_min ("snr" only)
+    change_min: float = 1.0           # "change": accept when the largest downstream |dO| reaches this [BPM unit]
+    change_safety: float = 1.1        # "change": aim this far above change_min when raising
+    change_max_raise: float = 10.0    # "change": largest factor from one attempt to the next (the largest |dO|
+                                      # is far above the noise, so its proportional estimate is good)
+    keep_at_limit: bool = False       # "change": when the reading / hardware limit stops the raise below the target,
+                                      # take the pair at the limit and keep it (ACCEPT_AT_LIMIT) instead of skipping;
+                                      # a pair below the target at the last attempt is kept too
     reading_limit: float = 2.0        # upper bound of |reading| while an actuator is moved [BPM unit]
     margin: float = 0.8               # A_up is computed with this share of the room to the limit
     corrector_limit: float = 5.0      # |corrector setting| limit [corrector unit]; 0 = none
@@ -538,13 +559,14 @@ def hardware_room(setting_before, limit, cap=0.0):
 
 
 def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream, own, planes, amplitude,
-                  hw_room, settings, outside_before=None, shots=None):
+                  hw_room, settings, outside_before=None, shots=None, last_attempt=False):
     """Judge one +/- pair. Returns a dict with the decision, the numbers behind it and the next amplitude.
 
     plus / minus: {"x": mean orbit, "y": mean orbit, "nshots": n} in names order (state_orbit).
     shots: optional {"+": (x, y), "-": (x, y)} raw shots for the jump and beam checks.
     outside_before: names of BPMs whose reading was already beyond the limit before this actuator was moved;
         they are left out of the limit (and listed).
+    last_attempt: no attempt is left after this pair ("change" with keep_at_limit keeps it instead of a retry).
     """
     names = [str(n) for n in names]
     s = settings
@@ -556,7 +578,7 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
         snr = {p: np.abs(d_o[p]) / sigma[p] for p in "xy"}
     out = {"amplitude": float(amplitude), "snr_min": float(s.snr_min), "fraction_min": float(s.fraction_min),
            "planes": list(planes), "names": names,
-           "snr": {p: snr[p] for p in "xy"}, "d_o": d_o, "reading": reading,
+           "snr": {p: snr[p] for p in "xy"}, "d_o": d_o, "reading": reading, "sigma": sigma,
            "upstream": np.asarray(upstream, bool), "downstream": np.asarray(downstream, bool),
            "own": np.asarray(own, bool), "reading_limit": float(s.reading_limit)}
 
@@ -619,15 +641,22 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
                                      or first_shot_lag(*shots["-"], sigma["x"], sigma["y"], s))
 
     # lower bound in the plane(s) the actuator moves, over the downstream BPMs (not the mover's own BPM)
-    counted = []
+    counted, changes = [], []
     for p in planes:
-        values = snr[p][np.asarray(downstream, bool)]
-        counted.append(values[np.isfinite(values)])
+        down = np.asarray(downstream, bool)
+        values = snr[p][down]
+        usable = np.isfinite(values)
+        counted.append(values[usable])
+        changes += [(abs(float(d)), f"{name}:{p}") for d, name, ok in
+                    zip(d_o[p][down], np.asarray(names)[down], usable) if ok]
     counted = np.concatenate(counted) if counted else np.array([])
     n_down = int(counted.size)
     n_ok = int(np.sum(counted >= s.snr_min))
+    biggest = max(changes) if changes else (None, None)
+    change_mode = s.criterion == CRITERION_CHANGE
     out.update(n_downstream=n_down, n_ok=n_ok, fraction=(n_ok / n_down) if n_down else None,
-               median_snr=float(np.median(counted)) if n_down else None)
+               median_snr=float(np.median(counted)) if n_down else None, criterion=s.criterion,
+               change_min=float(s.change_min), max_change=biggest[0], max_change_at=biggest[1])
 
     if over:
         worst = max(over, key=lambda item: item[1])
@@ -641,30 +670,56 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
         out.update(decision=SKIP_NO_DOWNSTREAM, reason="no downstream BPM with a noise value in the moved plane",
                    next_amplitude=float(amplitude))
         return _finish(out)
-    if n_ok >= s.fraction_min * n_down - 1e-9:
-        out.update(decision=ACCEPT, reason=f"{n_ok}/{n_down} downstream at S/N >= {s.snr_min:g}",
-                   next_amplitude=float(amplitude))
-        return _finish(out)
-
-    # below the lower bound: how far must it go up? S/N grows in proportion to the amplitude.
-    k = max(1, math.ceil(s.fraction_min * n_down - 1e-9))
-    s_k = float(np.sort(counted)[::-1][k - 1])  # the k-th largest S/N must reach snr_min
-    a_need = amplitude * s.snr_min / s_k if s_k > 0 else math.inf
+    if change_mode:
+        status = f"max |dO| {biggest[0]:.3g} at {biggest[1]}"
+        if biggest[0] >= s.change_min - 1e-12:
+            out.update(decision=ACCEPT, reason=f"{status} >= {s.change_min:g}", next_amplitude=float(amplitude))
+            return _finish(out)
+        # below the target: the change grows in proportion to the amplitude
+        a_need = amplitude * s.change_min / biggest[0] if biggest[0] > 0 else math.inf
+        safety, max_raise = s.change_safety, s.change_max_raise
+        status += f" < {s.change_min:g}"
+    else:
+        status = f"{n_ok}/{n_down} at S/N >= {s.snr_min:g}"
+        if n_ok >= s.fraction_min * n_down - 1e-9:
+            out.update(decision=ACCEPT, reason=f"{n_ok}/{n_down} downstream at S/N >= {s.snr_min:g}",
+                       next_amplitude=float(amplitude))
+            return _finish(out)
+        # below the lower bound: how far must it go up? S/N grows in proportion to the amplitude.
+        k = max(1, math.ceil(s.fraction_min * n_down - 1e-9))
+        s_k = float(np.sort(counted)[::-1][k - 1])  # the k-th largest S/N must reach snr_min
+        a_need = amplitude * s.snr_min / s_k if s_k > 0 else math.inf
+        safety, max_raise = s.raise_safety, s.max_raise
     out["a_need"] = a_need
     bound = "reading limit" + (f" at {limiting}" if limiting else "") if cap_by == "reading" else "hardware limit"
+    keep = change_mode and s.keep_at_limit
     if a_need > a_cap:
+        if keep and amplitude < 0.9 * a_cap and not last_attempt:
+            a_next = min(a_cap, amplitude * max_raise)
+            out.update(decision=RETRY_LOW, reason=f"{status}; needs about {a_need:.4g}, {bound} allows {a_cap:.4g}: "
+                                                  f"next {a_next:.4g}, to be kept at the limit", next_amplitude=float(a_next))
+            return _finish(out)
+        if keep:
+            out.update(decision=ACCEPT_AT_LIMIT, reason=f"{status}; needs about {a_need:.4g}, {bound} allows "
+                                                        f"{a_cap:.4g}: kept at the limit", next_amplitude=float(amplitude))
+            return _finish(out)
         decision = SKIP_READING if cap_by == "reading" else SKIP_HARDWARE
-        out.update(decision=decision,
-                   reason=f"{n_ok}/{n_down} at S/N >= {s.snr_min:g}; needs about {a_need:.4g}, {bound} allows {a_cap:.4g}",
+        out.update(decision=decision, reason=f"{status}; needs about {a_need:.4g}, {bound} allows {a_cap:.4g}",
                    next_amplitude=float(amplitude))
         return _finish(out)
-    a_next = min(a_need * s.raise_safety, amplitude * s.max_raise, a_cap)
+    a_next = min(a_need * safety, amplitude * max_raise, a_cap)
     if a_next <= amplitude * 1.02:
+        if keep:
+            out.update(decision=ACCEPT_AT_LIMIT, reason=f"{status}; {bound} does not allow more: kept at the limit",
+                       next_amplitude=float(amplitude))
+            return _finish(out)
         decision = SKIP_READING if cap_by == "reading" else SKIP_HARDWARE
-        out.update(decision=decision, reason=f"{n_ok}/{n_down} at S/N >= {s.snr_min:g}; {bound} does not allow more",
-                   next_amplitude=float(amplitude))
+        out.update(decision=decision, reason=f"{status}; {bound} does not allow more", next_amplitude=float(amplitude))
         return _finish(out)
-    out.update(decision=RETRY_LOW, reason=f"{n_ok}/{n_down} at S/N >= {s.snr_min:g}; next {a_next:.4g} (needs about {a_need:.4g})",
+    if keep and last_attempt:
+        out.update(decision=ACCEPT_AT_LIMIT, reason=f"{status}; last attempt: kept", next_amplitude=float(amplitude))
+        return _finish(out)
+    out.update(decision=RETRY_LOW, reason=f"{status}; next {a_next:.4g} (needs about {a_need:.4g})",
                next_amplitude=float(a_next))
     return _finish(out)
 
@@ -680,8 +735,13 @@ def _max_reading(names, reading):
     return {"at": best[0], "value": best[1]}
 
 
+def is_accepted(decision):
+    """True for the decisions whose pair stays in the data folder (ACCEPT, ACCEPT_AT_LIMIT)."""
+    return decision in (ACCEPT, ACCEPT_AT_LIMIT)
+
+
 def _finish(out):
-    out["accepted"] = out["decision"] == ACCEPT
+    out["accepted"] = is_accepted(out["decision"])
     out["retry"] = out["decision"].startswith("retry")
     out["skipped"] = out["decision"].startswith("skipped")
     return out
@@ -791,6 +851,8 @@ def start_amplitude(gain, *, sigma_x, sigma_y, base_x, base_y, downstream, plane
          |dO_i| - 2 delta_i, delta_i from today's sigma and the shots of the reference states).
     lower: over the downstream BPMs in the judged plane(s), the k-th largest g_i / sigma_i (k = fraction_min of
            them) must reach snr_min x raise_safety:   A_low = snr_min x raise_safety / (g / sigma)_(k)
+           criterion "change": the largest g_i over the same BPMs must reach change_min x change_safety:
+           A_low = change_min x change_safety / max g_i
     upper: A_up = margin x min_i (U - |O0_i|) / g_i over the BPMs inside the limit now (both planes);
            A_hw = hardware room.
     A = min(A_low, A_up, A_hw, start_max_factor x reference amplitude). If A_low is above the upper bounds,
@@ -821,18 +883,26 @@ def start_amplitude(gain, *, sigma_x, sigma_y, base_x, base_y, downstream, plane
         k = max(1, math.ceil(s.fraction_min * per_unit.size - 1e-9))
         return float(np.sort(per_unit)[::-1][k - 1])
 
-    s_k = kth(g)
+    def largest(values):
+        # "change": the largest change per unit amplitude over the same BPMs (downstream, judged planes, with sigma)
+        per_unit = np.concatenate([np.where(np.isfinite(sigma[p]), values[p], np.nan)[down] for p in planes])
+        per_unit = per_unit[np.isfinite(per_unit)]
+        return float(np.max(per_unit)) if per_unit.size else None
+
+    change_mode = s.criterion == CRITERION_CHANGE
+    pick = largest if change_mode else kth
+    s_k = pick(g)
     if s_k is None:
         out["reason"] = "no downstream BPM with a noise value"
         return out
     if s_k <= 0:
         # the reference amplitude was too small to show the response: what it shows is an upper estimate
-        s_k = kth(g_high)
+        s_k = pick(g_high)
         out["at_least"] = True
         if not s_k or s_k <= 0:
             out["reason"] = "the reference shows no response at the downstream BPMs"
             return out
-    a_low = s.snr_min * s.raise_safety / s_k
+    a_low = s.change_min * s.change_safety / s_k if change_mode else s.snr_min * s.raise_safety / s_k
     a_up, limiting = math.inf, None
     for p in "xy":
         for i in range(len(base[p])):
@@ -848,6 +918,45 @@ def start_amplitude(gain, *, sigma_x, sigma_y, base_x, base_y, downstream, plane
     out.update(a_low=a_low, a_up=a_up, limiting=limiting, amplitude=float(candidates[capped_by]), capped_by=capped_by,
                reachable=a_low <= min(a_up, float(hw_room)))
     return out
+
+
+def append_bpm_table(path, result, *, label, iteration, attempt, unit, bpm_unit, plus, minus, before=None,
+                     when=None):
+    """Add the BPM readings of one judged pair to the table at path (written with its header when new).
+
+    One row per BPM and plane: where the BPM is (upstream / downstream / own = the BPM on the mover), whether the
+    plane is the one judged, the orbit before (the last orbit with nothing moved, when known), the mean + and -
+    readings, dO = (O+ - O-) / 2, sigma and S/N = |dO| / sigma, with the decision of the pair. Readings in the
+    BPM unit. Rows of pairs that were not used (moved to rejected_pairs/) are kept: the decision says so."""
+    names = [str(n) for n in result["names"]]
+    stamp = (when or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    new = not os.path.isfile(path)
+    up, down, own = (np.asarray(result[k], bool) for k in ("upstream", "downstream", "own"))
+
+    def number(value, digits=6):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return ""
+        return f"{value:.{digits}g}" if np.isfinite(value) else ""
+
+    with open(path, "a", newline="") as file:
+        writer = csv.writer(file)
+        if new:
+            writer.writerow(["time", "actuator", "iteration", "attempt", "amplitude", "unit", "decision", "criterion",
+                             "max |dO| [" + bpm_unit + "]", "max at", "BPM", "plane", "side", "judged",
+                             f"before [{bpm_unit}]", f"plus [{bpm_unit}]", f"minus [{bpm_unit}]", f"dO [{bpm_unit}]",
+                             f"sigma [{bpm_unit}]", "S/N"])
+        for p in "xy":
+            sigma = np.asarray(result["sigma"][p], float)
+            for i, name in enumerate(names):
+                side = "own" if own[i] else "upstream" if up[i] else "downstream" if down[i] else ""
+                base = "" if before is None else number(np.asarray(before[p], float)[i])
+                writer.writerow([stamp, label, iteration, attempt, number(result["amplitude"]), unit, result["decision"],
+                                 result.get("criterion", ""), number(result.get("max_change")),
+                                 result.get("max_change_at") or "", name, p, side, int(p in result["planes"]), base,
+                                 number(np.asarray(plus[p], float)[i]), number(np.asarray(minus[p], float)[i]),
+                                 number(result["d_o"][p][i]), number(sigma[i]), number(result["snr"][p][i], 4)])
 
 
 def move_pair_out(folder, files, reason, tag):
@@ -878,7 +987,7 @@ def record_view(result):
     keys = ("decision", "reason", "amplitude", "next_amplitude", "snr_min", "fraction_min", "planes", "n_ok",
             "n_downstream", "fraction", "median_snr", "upstream_median_snr", "upstream_bpms", "a_up", "a_hw",
             "a_cap", "cap_by", "limiting_bpm", "a_need", "max_reading", "over_limit", "outside_before",
-            "jump_shots", "first_shot_lag", "reading_limit")
+            "jump_shots", "first_shot_lag", "reading_limit", "criterion", "change_min", "max_change", "max_change_at")
     view = {key: result.get(key) for key in keys if key in result}
     for key in ("a_up", "a_hw", "a_cap", "a_need"):
         if key in view and view[key] is not None and not np.isfinite(view[key]):

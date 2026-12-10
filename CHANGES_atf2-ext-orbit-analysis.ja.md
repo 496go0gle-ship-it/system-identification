@@ -147,3 +147,26 @@
 - machine-interfaces の RF-Track の模型は、2026-12-10 13:00 からムーバーに載った BPM も一緒に動かします。それより前に模型で撮った SysID のフォルダは、ムーバーの列の載った BPM が約 0（本当は約 −1）です。
 - `tests/sim_bba_gui_launcher.py`（`--trajectory`）と `tests/sim_bba_from_sysid.py` は、そのようなフォルダに警告を出します（補正電磁石の極性の警告と同じ形）。
 - SysID の窓の Response bounds（`amplitude_bounds.py`）は前から、載った BPM を下限の数えから外し、読みの上限（2 mm）には入れています。変更はありません。
+
+## 12/11 の簡単な方式：下流の変化の最大が 1 mm で採用、各 BPM の読みと S/N の記録、読みの図（2026-12-10）
+- **本人の決定（2026-12-10）：** 12/11 は「振った面の下流の BPM の読みの変化の最大が 1 mm を超えたら、その振り幅で採用」で測り、各 BPM の読みと S/N も記録に残す。BBA は S/N 3 以上の応答だけで R を作る（beam-based-alignment の同じ日の変更）。前の S/N の割合で決める方式は、今後の検証事項として残す。
+- **窓の「Accept when」（`amplitude_bounds.BoundsSettings.criterion`）：**
+  - `max downstream |dO| >= target`（起動時はこちら、`criterion="change"`）：ΔO ＝ (O₊ − O₋) ÷ 2（振る前から片側へ振ったときの変化）。振った面の下流の BPM（σ のある BPM。ムーバー自身の BPM と上流は除く）で \|ΔO\| の最大が目標（`change_min`、1 mm）以上なら採用。足りなければ、比例で目標の 1.1 倍（`change_safety`）になる振幅へ、1 回に 10 倍（`change_max_raise`、窓の「Max raise (x), |dO|」）まで上げる。読み 2 mm・5 A・1000 µm の上限、跳び、ビーム無しの扱いは前と同じ。
+  - `S/N at a share of downstream`（`criterion="snr"`、12/9 の方式）：前と同じ。記録に `criterion` が無い前のフォルダは、こちらとして読み戻す。`BoundsSettings` の既定もこちら（前のスクリプトとテストを変えないため）。
+  - 1 mm 方式では、S/N の欄は「S/N line, shown」（既定 3、BBA と同じ）で、判定には使わず、図の線とログの数だけに使う。切り替えると 1 と 3 が入れ替わる（手で変えた値は変えない）。
+  - 「Keep the pair below the target (at the limit or the last attempt)」（`keep_at_limit`、既定オフ）：オンにすると、上限のせいで目標に届かない台を、上限で撮った組で残し（判定 `accepted: below the target, kept`）、最後の試行で目標に届かない組も残す。オフなら前と同じくスキップ（R に列が無い）。
+  - 前の SysID のフォルダから初めの振幅を決めるとき（First amplitudes from）も、1 mm 方式では「一番大きい変化が 1.1 mm になる振幅」にする。
+  - データのフォルダの名前の最後は `_dO1mm`（前の方式は `_SN<下限>`）。
+- **各 BPM の読みと S/N の記録：** 判定した組ごとに、`bpm_readings.csv` に 1 BPM・1 面 1 行を足す（`amplitude_bounds.append_bpm_table`）。列：時刻、台、回、試行、振幅、判定、方式、下流の変化の最大とその BPM、BPM、面、上流／下流／自分（ムーバーに載った BPM）、判定に使った面か、振る前・＋・− の読み、ΔO、σ、S/N。使わなかった組（`rejected_pairs/`）の行も、判定の欄つきで残す。`sysid_settings.json` の組ごとの記録にも `criterion`・`change_min`・`max_change`・`max_change_at` を足した。
+- **新しいファイル `bpm_readings_summary.py`：** `bpm_readings.csv` から、採用した組ごとに 1 行（判定、振幅、下流の変化の最大と BPM、振った面の下流で S/N ≥ 3 の BPM の数）を出す。`--all` で使わなかった組も。
+- **見張りの図（線形の 3 段、指摘を受けて）：** 上から、ΔO［mm］（x と y、振った面は濃い色、±1 mm の線、一番大きい変化に ★）、符号つきの S/N（線は 3）、振った面の読みそのもの（振る前・＋・−、±2 mm の線）。＋ を撮った時点で下の段を描き、組の判定で全部を描き直す（`CombinedWorker.state_report`）。
+- `tests/sim_gui_launcher.py`：`--criterion change|snr`（既定 change）、`--change-min`、`--keep-at-limit`。`--snr-min` の既定は窓に任せる。
+- **確認：**
+  - 単体テスト 29 件（1 mm 方式 7 件を足した）が通った。
+  - シミュレーション（RF-Track、11/20 の雑音の表、MQD4BFF の y が −1.3 mm、51 台 72 面、0.136 G·m と 100 µm から）：
+    - `Keep` オフ：72 面中 40 面を採用。スキップ 32 面（読みの上限 24 面、ハードの上限（ムーバーの 1000 µm）8 面）。**y の補正電磁石は 13 台中 ZV2X だけが残った。** MQD4BFF の y が −1.3 mm なので、上限 2 mm まで 0.7 mm（余裕 0.8 で 0.56 mm）しか動かせず、MQD4BFF が一番大きく動く台は 1 mm に届かない。
+    - このフォルダの R（S/N 3 以上）で BBA（ムーバーを 100 µm rms ずらした所から 10 回）：真の軌道 rms x／y 1638／5911 → 309／4691 µm。模型の雑音の無い R（72 列）なら 15／37 µm。
+    - `Keep` オン（最後の試行の組を残す前の版）：62 面を採用（うち上限で残した 22 面）、10 面は上限ぎりぎりを狙った組がプローブで 2 mm を超えて試行を使い切った。BBA は S/N 3 以上で 20／60 µm、全部の応答で 35／64 µm。
+    - `Keep` オン（今の版：最後の試行の組も残す）：71 面を採用（1 mm に届いた 41 面、目標の下で残した 30 面）。ZV3X だけ、3 回目がプローブの上限で撮れず試行を使い切った。BBA（71 列）は S/N 3 以上で 17／53 µm、全部の応答で 17／44 µm。
+    - 窓を通した確かめ（`tests/gui_bounds_check.py`）25 項目が通った（1 mm 方式の名前 `_dO1mm` と S/N の線 3 を足した）。
+  - 実機ではまだ試していません。

@@ -21,6 +21,7 @@ Run from system-identification/:
     ../venv/bin/python tests/sim_gui_launcher.py --actuators FILE      # only the actuators of a selection file
                                                                        # (e.g. low_snr_actuators.txt), or 'all'
     ../venv/bin/python tests/sim_gui_launcher.py --ict                 # 'No beam: ICT' ticked (simulated DR ICT)
+    ../venv/bin/python tests/sim_gui_launcher.py --criterion snr       # the S/N share of 12/9 instead of |dO| >= 1 mm
     ../venv/bin/python tests/sim_gui_launcher.py --model-noise         # 10 um at every BPM instead of the table
     ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START / beam back / RESUME itself
 """
@@ -55,7 +56,14 @@ def parse():
     parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
     parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
     parser.add_argument("--noise-shots", type=int, default=300)
-    parser.add_argument("--snr-min", type=float, default=1.0)
+    parser.add_argument("--criterion", choices=("change", "snr"), default="change",
+                        help="accept when the largest downstream |dO| reaches --change-min (from 12/11), or the S/N "
+                             "share of 12/9")
+    parser.add_argument("--change-min", type=float, default=1.0, help="target of the largest downstream |dO| [mm]")
+    parser.add_argument("--keep-at-limit", action="store_true",
+                        help="keep the pair at the reading / hardware limit when the |dO| target is out of reach")
+    parser.add_argument("--snr-min", type=float, default=None,
+                        help="S/N lower bound (criterion snr, default 1) or S/N line (change, default 3)")
     parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")
     parser.add_argument("--actuators", default="",
                         help="selection file as for 'Load actuators' (e.g. low_snr_actuators.txt of "
@@ -154,7 +162,11 @@ def main():
     window.bounds_checkbox.setChecked(True)
     window.corrector_limit_spinbox.setValue(5.0 * simlib.GM_PER_A)
     window.noise_shots_spinbox.setValue(args.noise_shots)
-    window.snr_min_spinbox.setValue(args.snr_min)
+    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(args.criterion))
+    window.change_min_spinbox.setValue(args.change_min)
+    window.keep_at_limit_checkbox.setChecked(args.keep_at_limit)
+    if args.snr_min is not None:
+        window.snr_min_spinbox.setValue(args.snr_min)
     window.reference_folder_input.setText(args.reference)
     window.ict_checkbox.setChecked(args.ict)
     window.ict_name_combo.setCurrentText(simlib.SIM_ICT)
@@ -268,7 +280,7 @@ def main():
                 return
             if window.thread is None and window.worker is None:
                 refresh()
-                folder = os.path.expanduser(window.working_directory_input.text().strip())  # with _SN<lower bound>
+                folder = os.path.expanduser(window.working_directory_input.text().strip())  # with _dO1mm or _SN<lower bound>
                 window.grab().save(os.path.join(folder, "selftest_window.png"))
                 panel.grab().save(os.path.join(folder, "selftest_injector.png"))
                 state["code"] = summary(folder, events, time.time() - t0, chosen, window.mover_names)
@@ -300,7 +312,7 @@ def summary(folder, events, seconds, chosen=(), movers=()):
               f"amplitude {float(info.get('amplitude') or 0):.4g}  {info.get('reason', '')[:70]}")
     data = sorted(os.path.basename(p) for p in glob.glob(os.path.join(folder, "DATA_*.pkl")))
     rejected = sorted(os.path.basename(p) for p in glob.glob(os.path.join(folder, "rejected_pairs", "*.pkl")))
-    accepted = [label for label, info in decisions.items() if info.get("decision") == "accepted"]
+    accepted = [label for label, info in decisions.items() if str(info.get("decision", "")).startswith("accepted")]
     kinds = [e.get("kind") for e in record.get("events") or []]
     print(f"   DATA files {len(data)} (2 x accepted {2 * len(accepted)}); rejected_pairs/: {', '.join(rejected) or 'none'}")
     print(f"   events in the record: {', '.join(sorted(set(k for k in kinds if k)))}")
