@@ -18,6 +18,8 @@ Run from system-identification/:
     ../venv/bin/python tests/sim_gui_launcher.py                       # window + injector panel
     ../venv/bin/python tests/sim_gui_launcher.py --auto-events         # + the jump at ZH7X '+' and beam stop at ZV10X '-'
     ../venv/bin/python tests/sim_gui_launcher.py --reference DIR       # first amplitudes from an earlier SysID folder
+    ../venv/bin/python tests/sim_gui_launcher.py --actuators FILE      # only the actuators of a selection file
+                                                                       # (e.g. low_snr_actuators.txt), or 'all'
     ../venv/bin/python tests/sim_gui_launcher.py --ict                 # 'No beam: ICT' ticked (simulated DR ICT)
     ../venv/bin/python tests/sim_gui_launcher.py --model-noise         # 10 um at every BPM instead of the table
     ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START / beam back / RESUME itself
@@ -55,6 +57,9 @@ def parse():
     parser.add_argument("--noise-shots", type=int, default=300)
     parser.add_argument("--snr-min", type=float, default=1.0)
     parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")
+    parser.add_argument("--actuators", default="",
+                        help="selection file as for 'Load actuators' (e.g. low_snr_actuators.txt of "
+                             "pick_low_snr_actuators.py), or 'all'; default: 6 correctors and 2 movers")
     parser.add_argument("--no-orbit-offset", action="store_true", help="leave QF7FF at 0 (all readings near 0)")
     parser.add_argument("--auto-events", action="store_true",
                         help="also add the events of the headless test: a jump at ZH7X '+', a one-read beam dip at "
@@ -153,7 +158,19 @@ def main():
     window.reference_folder_input.setText(args.reference)
     window.ict_checkbox.setChecked(args.ict)
     window.ict_name_combo.setCurrentText(simlib.SIM_ICT)
-    for widget, names in ((window.correctors_list, simlib.CORRECTORS + simlib.MOVERS), (window.bpms_list, simlib.BPMS)):
+    wanted = simlib.CORRECTORS + simlib.MOVERS
+    if args.actuators == "all":
+        wanted = [window.correctors_list.item(i).text() for i in range(window.correctors_list.count())]
+    elif args.actuators:
+        offered = {window.correctors_list.item(i).text(): window.correctors_list.item(i)
+                   for i in range(window.correctors_list.count())}
+        wanted, ignored = gui.match_selection(gui.read_selection_file(os.path.expanduser(args.actuators)), offered,
+                                              window.mover_names, getattr(itf, "quadrupoles", None) or [])
+        if ignored:
+            print(f"Not in this window: {', '.join(ignored)}")
+        if not wanted:
+            sys.exit(f"no actuator of this window in {args.actuators}")
+    for widget, names in ((window.correctors_list, wanted), (window.bpms_list, simlib.BPMS)):
         widget.clearSelection()
         for name in names:
             for item in widget.findItems(name, exact):
@@ -254,7 +271,7 @@ def main():
                 folder = os.path.expanduser(window.working_directory_input.text().strip())  # with _SN<lower bound>
                 window.grab().save(os.path.join(folder, "selftest_window.png"))
                 panel.grab().save(os.path.join(folder, "selftest_injector.png"))
-                state["code"] = summary(folder, events, time.time() - t0)
+                state["code"] = summary(folder, events, time.time() - t0, chosen, window.mover_names)
                 app.quit()
             elif time.time() - t0 > args.timeout:
                 print(f"[selftest] no end after {args.timeout:.0f} s: STOP pressed")
@@ -268,8 +285,9 @@ def main():
     return app.exec()
 
 
-def summary(folder, events, seconds):
-    """Print what the run left in the folder; 0 when every actuator was accepted and the events were handled."""
+def summary(folder, events, seconds, chosen=(), movers=()):
+    """Print what the run left in the folder; 0 when every actuator was judged, only accepted pairs are left and the
+    events were handled (the jump at ZH7X '+' and the beam stop at ZV10X '-', when those are selected)."""
     record_file = os.path.join(folder, "sysid_settings.json")
     if not os.path.isfile(record_file):
         print(f"[selftest] no {record_file}")
@@ -289,9 +307,12 @@ def summary(folder, events, seconds):
     print(f"   injector: {' | '.join(events.log)}")
     final = [label for label, info in decisions.items() if info.get("final")]
     skipped = [label for label in final if label not in accepted]
-    ok = (len(decisions) == 10 and len(final) == 10 and len(data) == 2 * len(accepted)
-          and any("jump" in name for name in rejected) and any("no_beam" in name for name in rejected))
-    print(f"[selftest] {'OK' if ok else 'NOT OK'}: all 10 judged ({len(accepted)} accepted"
+    # the window measures the movers in x and y and the H/V correctors (Z...); it leaves out IPKICK and the like
+    planes = sum(2 if name in movers else 1 for name in chosen if name in movers or name.upper().startswith("Z")) or 10
+    ok = (len(decisions) == planes and len(final) == planes and len(data) == 2 * len(accepted)
+          and ("ZH7X" not in chosen or any("jump" in name for name in rejected))
+          and ("ZV10X" not in chosen or any("no_beam" in name for name in rejected)))
+    print(f"[selftest] {'OK' if ok else 'NOT OK'}: all {planes} judged ({len(accepted)} accepted"
           + (f"; skipped {', '.join(skipped)}: tick 'Retry actuators skipped earlier' and START again" if skipped else "")
           + "), only accepted pairs left in the folder, the jump and the beam stop taken again through the window")
     return 0 if ok else 1

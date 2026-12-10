@@ -130,3 +130,15 @@
   - 確認：撮ったときの軌道からモデルの R で 3 回補正すると、真の軌道の rms x／y が 66／332 → 9／79 µm。ムーバーを 100 µm ずらした状態から 10 回で 716／2478 → 5／18 µm。
   - machine-interfaces で模型の補正電磁石の極性が逆になった（実機に合わせた）。12/10 より前に模型で撮った SysID のフォルダは、補正電磁石の列の符号が今の模型と逆なので撮り直す。`sim_bba_from_sysid.py` と `sim_bba_gui_launcher.py --trajectory` は、そういうフォルダに警告を出す。SysID のシミュレーション（`sim_gui_launcher.py --selftest`）と単体テスト 22 件は通った。
   - 手順：`corrector-mover-bba-notes/bba-sim-howto.md`。
+
+- 2026-12-10（S/N の図を線形に、埋もれた台だけを選ぶ、データのフォルダに置くファイル）
+  - S/N の縦軸を線形にした（本人の希望）：`plot_sysid_responses.py` の下の段と、SysID の窓の見張りの図の上の段（前は対数と symlog）。記録の無いフォルダ（11/20 など）では、S/N 1 の線を引く。
+  - `plot_sysid_responses.py`：実機の並び（sequence）には四極電磁石が無く、その上の BPM（MQD4BFF など）しか無い。図のスクリプトはムーバーの位置を探せず、実機のフォルダでは上流と自分の BPM の色分けが無く、ムーバーが図の最後に名前順で並んでいた。窓の判定（`amplitude_bounds.bpm_sides`）と同じく、M＋名前の BPM で位置を探すようにした。`--noise` で雑音の表を指定できる。
+  - 新しいファイル `pick_low_snr_actuators.py`：SysID のフォルダの応答の図の数値（`responses.csv`）から、雑音に埋もれた台を選ぶ。埋もれた＝振った面の下流の BPM のうち、S/N ≥ `--snr`（既定 1）が `--fraction`（既定 50%）に届かない（窓の下限と同じ決め方）。選んだ台を `low_snr_actuators.txt` に書き（窓の「Load actuators」で読める）、台ごとに、振幅が何倍要るかを出す。振幅そのものは、窓の「First amplitudes from」に元のフォルダを入れて、窓が決める。
+  - `tests/sim_gui_launcher.py --actuators FILE|all`：選択ファイルの台だけ（または全部）を選んで開く。`--selftest` の合否は、選んだ面の数で数える。
+  - 新しいフォルダ `data_folder_files/`：データのフォルダ（`~/CERN-Flight_Simulator-Data/`）に写して使う、窓の初めの設定の参照 `00_options.md` と、コピペ用のコマンド `00_commands.md`。
+  - ZX（ZX1X・ZX2X）を水平（x）の補正電磁石として扱う：`plot_sysid_responses.py`・`pick_low_snr_actuators.py`・`start_amplitudes.py` は「ZH なら x、ほかは y」で面を決めていて、ZX を y で判定していた。窓とインターフェース（`hcorrs`）は ZX を x で振る。
+  - **確認：**
+    - 11/20 の実機のフォルダ（11/20 の雑音の表）で選ぶと、補正電磁石 11 台が埋もれていた（どれも ±0.01 A、要る倍率 1.4〜7.1）。ムーバーは 100 µm で全部届いていた。
+    - シミュレーション：1 回目に 51 台（72 面）を 0.136 G·m（0.01 A）と 100 µm で振り、埋もれた 7 台を選んだ。2 回目にその 7 台だけを、1 回目のフォルダを「First amplitudes from」に入れて S/N 1 で振ると、6 台を採用（5 台は 1 回目の試行で）。下流の BPM のうち S/N 1 以上の数は、ZV1X 11/24 → 20/24、ZV2X 9/24 → 22/24、ZV3X 5/23 → 21/23、ZX2X 7/22 → 16/22、ZH6X 0/18 → 9/18、ZH8X 7/17 → 15/17。ZX1X は 3 回の試行を使い切った（2/24 → 10/24）。下限の近くでは測った S/N に雑音が混ざり、振幅を上げても比例して増えないので、要る振幅を小さく見積もる。
+    - 単体テスト 22 件が通った。実機ではまだ試していません。

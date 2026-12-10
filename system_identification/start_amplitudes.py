@@ -89,7 +89,7 @@ def main(argv=None):
                 print(f"{label:10s} not in the reference")
                 counts["missing"] = counts.get("missing", 0) + 1
                 continue
-            plane = axis or ("x" if name.upper().startswith("ZH") else "y")
+            plane = axis or ("x" if name.upper().startswith(("ZH", "ZX")) else "y")  # ZX: horizontal
             _, downstream, _ = ab.bpm_sides(name, bpms, sequence, mover=mover)
             if mover:
                 q = orbit_state.get_quadrupoles([name])

@@ -1728,7 +1728,7 @@ class MainWindow(CorrectorSysIDWindow):
             bottom.bar(idx + offset, reading, width, color=color, alpha=1.0 if moved else 0.6, label=plane)
         for sign in (1, -1):
             top.axhline(sign * info["snr_min"], color="C3", lw=1.2, ls="-")
-        top.set_yscale("symlog", linthresh=1.0)
+        # linear S/N axis (2026-12-10; it was symlog)
         top.axvline(device, ls="--", lw=1.5, color="purple")
         top.legend(loc="upper left", fontsize=7, ncol=3, framealpha=0.6)
         top.grid(color="#EEEEEE")

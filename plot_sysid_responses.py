@@ -3,14 +3,15 @@
 One PNG per actuator (and one PDF with all of them), like corrector-mover-bba-notes/analysis-1119-1120/response_per_bpm
 but for any folder of SysID_corrector_and_mover_GUI.py, from the machine or from the simulation:
   top     R = (orbit(+) - orbit(-)) / step at every BPM, x and y; error bar = sigma * sqrt(1/n+ + 1/n-) / |step|
-  bottom  S/N = |dO| / sigma (log scale), dO = (orbit(+) - orbit(-)) / 2, with the lower bound the run used
+  bottom  S/N = |dO| / sigma (linear scale since 2026-12-10), dO = (orbit(+) - orbit(-)) / 2, with the lower bound
+          the run used (S/N 1 when the folder has no record)
   upper right: the amplitude +/-A that was set (step = 2A, from the readbacks of the two states), the decision of
           the response bounds, the time of the pair
   grey: BPMs upstream of the actuator (true response 0); light orange: the mover's own BPM (moves with it)
 sigma is the noise table of the folder (bpm_noise_*.csv written at START, or the table the run was given); without
-one, the shot scatter of the two states is used and the figure says so.
+one, the shot scatter of the two states is used and the figure says so. --noise TABLE.csv uses that table instead.
 
-    ../venv/bin/python plot_sysid_responses.py FOLDER [--out DIR] [--iteration N]
+    ../venv/bin/python plot_sysid_responses.py FOLDER [--out DIR] [--iteration N] [--noise TABLE.csv]
 
 Writes FOLDER/response_plots/NN_<actuator>.png, all_actuators.pdf and responses.csv (every number of the figures).
 """
@@ -67,8 +68,8 @@ def load_record(folder):
     return {}
 
 
-def noise_table(folder, record, bpm_unit):
-    candidates = [ab.newest_noise_table(folder), (record.get("settings") or {}).get("noise_table_file")]
+def noise_table(folder, record, bpm_unit, given=""):
+    candidates = [given] if given else [ab.newest_noise_table(folder), (record.get("settings") or {}).get("noise_table_file")]
     for path in candidates:
         if path and os.path.isfile(path):
             return ab.NoiseTable.from_csv(path, bpm_unit), path
@@ -96,12 +97,13 @@ def last_bounds(record, label, iteration):
     return {}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("folder")
     parser.add_argument("--out", default="", help="output folder (default FOLDER/response_plots)")
     parser.add_argument("--iteration", type=int, default=0)
-    args = parser.parse_args()
+    parser.add_argument("--noise", default="", help="noise table (CSV) to use instead of the folder's own")
+    args = parser.parse_args(argv)
     folder = os.path.abspath(os.path.expanduser(args.folder))
     out = os.path.abspath(args.out or os.path.join(folder, "response_plots"))
     record = load_record(folder)
@@ -119,13 +121,17 @@ def main():
     sequence = list(State(filename=status).get_sequence()) if os.path.isfile(status) else []
     order = {name: i for i, name in enumerate(sequence)}
 
-    def position(name):  # a quadrupole is split in the sequence: QD4BFF_1, QD4BFF_2
-        if name in order:
+    def position(name):  # a quadrupole is split in the sequence (QD4BFF_1, QD4BFF_2) or, in the machine's
+        if name in order:  # sequence, only the BPM on it is there (MQD4BFF), as amplitude_bounds.bpm_sides
             return order[name]
-        return next((i for i, element in enumerate(sequence) if element.startswith(name + "_")), 10 ** 6)
+        split = next((i for i, element in enumerate(sequence) if element.startswith(name + "_")), None)
+        return split if split is not None else order.get(f"M{name}", 10 ** 6)
 
     keys = sorted(found, key=lambda k: (position(k[0]), k[0], k[1] or ""))
-    table, table_path = noise_table(folder, record, bpm_unit)
+    noise_given = os.path.abspath(os.path.expanduser(args.noise)) if args.noise else ""
+    if noise_given and not os.path.isfile(noise_given):
+        sys.exit(f"no noise table {noise_given}")
+    table, table_path = noise_table(folder, record, bpm_unit, noise_given)
     default_snr = (settings.get("response_bounds") or {}).get("snr_min")
     os.makedirs(out, exist_ok=True)
     warnings.filterwarnings("ignore")
@@ -144,7 +150,7 @@ def main():
         amplitude = abs(step) / 2.0
         scale = 1e3 * ab.UNIT_PER_UM.get(bpm_unit, 1e-3) if mover else 1.0  # movers in um/um
         r_unit = "um/um" if mover else f"{bpm_unit}/{corrector_unit}"
-        moved = axis or ("x" if name.upper().startswith("ZH") else "y")
+        moved = axis or ("x" if name.upper().startswith(("ZH", "ZX")) else "y")  # ZX: H, as the interface
         if sequence and position(name) < 10 ** 6:
             upstream, downstream, own = ab.bpm_sides(name, bpms, sequence, mover=mover)
         else:
@@ -183,13 +189,13 @@ def main():
             color = BLUE if p == "x" else ORANGE
             a_r.axhline(0, color=GREY, lw=0.8)
             a_r.errorbar(xb, r, yerr=err, fmt="o", ms=5, color=color, mec="white", mew=0.8, elinewidth=1.2, zorder=3)
-            a_s.plot(xb, np.clip(snr, 1e-2, None), "o", ms=5.5, color=color, mec="white", mew=0.8, zorder=3)
-            a_s.set_yscale("log")
-            if snr_min:
-                a_s.axhline(snr_min, color=GREY, lw=1, ls=(0, (4, 3)))
-                a_s.text(-0.45, snr_min, f"lower bound S/N {snr_min:g}", fontsize=8.5, color=GREY, va="bottom")
-            top = np.nanmax(snr) if np.isfinite(snr).any() else 10.0
-            a_s.set_ylim(0.01, max(30.0, 2.0 * top))
+            a_s.plot(xb, snr, "o", ms=5.5, color=color, mec="white", mew=0.8, zorder=3)
+            line = snr_min or 1.0  # the lower bound of the run; S/N 1 (the noise) when the folder has no record
+            a_s.axhline(line, color=GREY, lw=1, ls=(0, (4, 3)))
+            a_s.text(-0.45, line, f"lower bound S/N {snr_min:g}" if snr_min else "S/N 1 (the noise)", fontsize=8.5,
+                     color=GREY, va="bottom")
+            top = np.nanmax(snr) if np.isfinite(snr).any() else 0.0
+            a_s.set_ylim(0.0, max(3.0 * line, 1.08 * top))  # linear (2026-12-10): small S/N sit on the axis
             dimmed = p != moved
             a_r.set_title(f"{p}: response R [{r_unit}]" + ("  (moved plane)" if not dimmed else "  (other plane)"),
                           loc="left", color=GREY if dimmed else TEXT)
