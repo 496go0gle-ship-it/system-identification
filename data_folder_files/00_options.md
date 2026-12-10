@@ -14,42 +14,24 @@
 |---|---|---|
 | インターフェース | `ATF2_Ext` | シミュレーションは `ATF2_Ext_RFT` |
 | BPM | 24 台（11/19 の 20 台に MPREIP・MQD20X・MQM12FF・MQM13FF を足す） | 20 台のままだと、QD2AFF・QF1FF・QD0FF のムーバーの下流に BPM が無く、判定できない |
-| Actuators | 全部 | 「Load actuators」でファイルから選べる（2 節） |
-| Use response bounds | オン | |
-| Accept when ／ Target max \|dO\| | max downstream \|dO\| ≥ target ／ 1 mm【決：2026-12-10】 | 起動時はこの設定。測定中に目標を変えられる。もう一つの「S/N at a share of downstream」は使わない【決】 |
-| S/N line, shown ／ Max raise (x), \|dO\| | 3 ／ ×10 | S/N は判定に使わず、図の線とログの数だけ（BBA と同じ 3）。S/N ＝ \|ΔO\| ÷ σ |
-| Keep the pair below the target (at the limit or the last attempt) | オン【決：2026-12-10 夜、既定でオン】 | オン：2 mm などの上限か、3 回目の試行で 1 mm に届かない台も、そこで撮った組を残す（選んだ BPM 全部の読み）。使う要素は BBA の S/N 3 で決まる。オフ：その台はスキップ（R に列が無い）。12/10 のシミュレーション（MQD4BFF の y −1.3 mm）では、オンで 72 面中 71 面が残った（オフなら y の補正電磁石 13 台中 12 台がスキップ） |
-| BPM reading limit ／ Margin | 2 mm【決】／ 0.8 | |
+| Actuators | 全部 | 「Load actuators」でファイルから選べる |
+| Response bounds の欄（2026-12-10 夜から、使う欄だけ） | 下の 9 つ | 窓に無いもの（決まった値で固定）：S/N の割合の方式、跳び、ビーム無し（BPM・ICT）、σ の CSV、初めの振幅を前のフォルダから、スキップした台の撮り直し、終わりの雑音、Keep のチェック（常にオン）。Initial amplitudes file も窓に無い。どれも使わない【決：2026-12-10 夜】 |
+| Accept at max downstream \|dO\| [mm] (live) | 1 mm【決：2026-12-10】 | 振った面の下流の BPM の \|ΔO\| ＝ \|O₊ − O₋\| ÷ 2 の最大がこれ以上なら、その振り幅で、選んだ BPM 全部の読みを記録する。測定中に変えられる（次の組から） |
+| Raise per try at most (x) | ×10 | 足りないとき、次の振り幅は「比例で 1.1 mm になる振り幅」。ただし前の振り幅の 10 倍まで |
+| Tries per actuator | 3 | 1 台で振る組（± 1 組）の数。3 回目でも 1 mm に届かなければ、その組を残す |
+| BPM reading limit ／ Margin to the limit | 2 mm【決】／ 0.8 | 振っている間、選んだ BPM のどれも \|読み\| が 2 mm を超えないようにする。振り幅は、今の読みから 2 mm までの余裕の 8 割までにする。上限のせいで 1 mm に届かない台は、上限で撮った組を残す【決】 |
+| Probe shots | 3 | 振った直後にこのショット数を読み、2 mm を超えたら記録せずに戻して振り幅を下げる |
 | Corrector \|setting\| limit ／ Mover \|position\| limit | 5 A【決】／ 1000 µm【決】 | |
-| Max attempts ／ Max raise (x), S/N | 3 ／ ×3 | Max raise (x), S/N は前の方式（S/N at a share）だけで使う |
-| First amplitudes from | 空【決：使わない】 | 入れると、台ごとの初めの振幅を前のフォルダの応答から計算する（12/9 に足した別のロジック） |
-| Initial amplitudes file | 空 | |
+| Noise at START: shots | 1800 | START のときに BPM の雑音 σ を測る（S/N ＝ \|ΔO\| ÷ σ の σ）。1800 ショットは 3.12 Hz で 10 分。表はフォルダの `bpm_noise_*.csv` で、BBA の S/N 3 もこれを使う |
 | Initial hkick ／ vkick | 計画書で決める | 全部の補正電磁石がこの振幅から始まる。起動時は 0.01 が入っている。0.01 A から始めても、1 回に最大 10 倍まで上げるので、3 回で 0.01 → 0.1 → 1 A まで届く（12/10 のシミュレーションは 0.136 gauss·m ＝ 0.01 A から） |
 | Mover initial X ／ Y | 100 µm | 11/20 は 100 µm で、判定できたムーバーの面はすべて S/N 1 の下限に届いた |
 | Number of cycles | 1 | |
-| Noise sigma | 空（START のときに測る）、shots 1800 | 1800 ショットは、3.12 Hz で 10 分 |
-| Probe shots | 3 | |
-| Jump（上流の S/N の中央値 ／ ショット） | 0.5 ／ 5σ・50% | |
-| No beam：shot-to-shot ／ Noise median sigma ≤ | 5 ／ 0.2 mm | |
-| Retry actuators skipped earlier | オフ | |
 | BPM samples（1 状態のショット数） | 計画書で決める（11/19 は 10） | |
 | Data folder | 新しいフォルダ | 名前の最後に `_dO1mm` が付く（前の方式は `_SN<下限>`）。組ごとの各 BPM の読みと S/N は `bpm_readings.csv` |
 
-## 2. 一部の台だけ測り直す（12/10 の昼の案：雑音に埋もれた台だけ。12/11 は使わない【決】）
+## 2. 一部の台だけ測り直す（12/10 の昼の案）
 
-12/11 の実機テストでは使わない（1 節の決定）。1 mm 方式は台ごとに振幅を上げるので、全部の台を 1 節で測れば要らない。記録のために残す。1 節との違いだけを書く。
-
-| 欄 | 値 |
-|---|---|
-| Actuators | 「Load actuators」で `low_snr_actuators.txt` を読む。このファイルは `pick_low_snr_actuators.py` で作る（`00_commands.md` の 5） |
-| First amplitudes from | 選んだ元のフォルダ。そのフォルダの応答から、振幅を何倍にするかが決まる |
-| Data folder | 新しいフォルダ。元のフォルダに書き足さない |
-
-- **「埋もれた」の決め方：** 振った面の下流の BPM のうち、S/N 1 以上が半分に届かない台。窓の Response bounds の下限と同じ決め方。
-- **11/20 で選ぶと（Mac で 11/20 の雑音の表を使った結果）：** 補正電磁石 11 台。ZH3X・ZH4X・ZH5X・ZV8X・ZH7X・ZH8X・ZV10X・ZH9X・ZH10X・ZH1FF・ZV1FF。
-  - どれも ±0.01 A で振っていた。
-  - 下限に届くには、振幅が 1.4〜7.1 倍要る（0.014〜0.071 A。窓と同じく、余裕の 1.2 倍を含む）。
-- **ムーバー：** 11/20 は 100 µm で、判定できた面はどれも下限に届いていた。QD2AFF・QF1FF・QD0FF は、選んだ BPM が下流に無く、判定できなかった。
+12/11 は使わない【決】。2026-12-10 夜から、窓に「First amplitudes from」が無いので、この案は窓ではできない。12/10 昼の版の手順は git の履歴（`cef407c`）にある。
 
 ## 3. BBA 統合版（`BBA_corrector_and_mover_GUI.py`）
 

@@ -175,3 +175,15 @@
 - **本人の決定（2026-12-10 夜）：** 「Keep the pair below the target (at the limit or the last attempt)」は既定でオン（オフにする意味が今のところない）。「1 mm を超えたら採用」は、どれか 1 台の BPM の変化が 1 mm を超えたら、その振り幅で選んだ BPM 全部の読みを SysID の記録に残すこと。列の中のどの要素を使うかは、BBA で S/N を判定するときに初めて決める。
 - **変更：** `BoundsSettings.keep_at_limit` の既定を True に、窓のチェックを既定でオンに。前のフォルダの記録に無いときもオン。`tests/sim_gui_launcher.py` の `--keep-at-limit` は既定オン（`--no-keep-at-limit` で外す）。
 - **確かめ：** 単体テスト 31 件（既定がオンであること、最後の試行の組を残すこと、を足した）、窓の確かめ 26 項目が通った。コードは前から、採用した組で選んだ BPM 全部（24 台 × x・y）の読みを `DATA_<台>_p/m<回>.pkl` と `bpm_readings.csv` に残している（シミュレーションの ZH1X・ZV1X で 48 行ずつ）。
+
+## 窓の Response bounds を、12/11 の方式で使う欄だけに（2026-12-10 夜）
+- **本人の指示（2026-12-10 夜）：** 「使うやつだけ残して」「最初の BPM を測定するやつは残して」。「Keep the below target は GUI で選択できるようにしなくていい。そもそもチェックを外すタイミングがないのだから、実機運転の時に判断がブレると面倒」。
+- **窓に残した 9 つ：** Accept at max downstream \|dO\| [mm] (live)（1 mm）、Raise per try at most (x)（×10）、Tries per actuator（3）、BPM reading limit（2 mm）、Margin to the limit（0.8）、Probe shots（3）、Corrector \|setting\| limit（5 A）、Mover \|position\| limit（1000 µm）、Noise at START: shots（START のときの雑音の測定）。名前を、何をするかが分かるものに変えた（前の Target max \|dO\|、Max raise (x), \|dO\|、Max attempts）。
+- **窓から外したもの（`_read_bounds_settings` で決まった値に固定）：** Use response bounds（常にオン）、Accept when（1 mm だけ）、S/N の割合と S/N の線（線は 3 で固定）、Max raise (x), S/N、Keep the pair below the target（常にオン）、跳び 2 つ、ビーム無し（BPM の割合・shot-to-shot・撮り直しの回数・START の σ の中央値・ICT）、σ の CSV、終わりの雑音、First amplitudes from、Retry actuators skipped earlier。前の自動調整の欄（Auto-adjust factor、Target orbit excursion）と Initial amplitudes file も出さず、ファイルは使わない（記録からも戻さない）。
+- **`amplitude_bounds.BoundsSettings.jump_and_beam_checks`（既定 True、窓は False）：** 跳びの判定、ビーム無しの判定（状態・プローブ・ICT）、START の σ の中央値の判定を、まとめて止める。窓を使わないシミュレーション（`tests/sim_bounded_sysid.py`）と前のスクリプトは、前と同じく判定を使う。
+- **試行を使い切ったとき：** 3 回目がプローブで 2 mm を超えるなどで撮れなかったとき、それまでに撮れた組のうち一番大きく動いた組を `rejected_pairs/` から戻して残す（`accepted: below the target, kept`）。前はスキップしていた。
+- 開始のログ行に「no jump / no-beam checks」と出る。
+- `tests/sim_gui_launcher.py`：`--criterion`、`--keep-at-limit`、`--snr-min`、`--reference`、`--ict` を外した。`--selftest` は事故を入れない（`--auto-events` を付けたときだけ）。
+- **確かめ：** 単体テスト 32 件（判定を止めたときのテストを足した）、窓の確かめ 19 項目（窓に無い欄、固定した値、試行を使い切ったときに一番大きい組を残す、を足した）が通った。
+- **全部の台（シミュレーション、51 台 72 面、MQD4BFF の y −1.3 mm、事故なし）：** 72 面すべてを採用（1 mm に届いた 41 面、目標の下で残した 31 面。うち QM15FF:y は試行を使い切ったので一番大きい組を残した）。その R（S/N 3 以上、2028 要素中 801）で BBA（ムーバーを 100 µm rms ずらした所から 10 回）：真の軌道 rms x／y 1638／5911 → 18／65 µm。
+- **判定を止めたことの意味（シミュレーション、`--auto-events`）：** ビームを止めたまま戻さないと、窓は止まらず、プローブの読みが 2 mm を超えるため、そのあとの 6 面がすべてスキップになった（組は保存されない）。ZH8X の ＋ に 1 回の瞬低を入れると、振り幅が 1/10 に下がって試行を使い、0.11 mm の組が残った。

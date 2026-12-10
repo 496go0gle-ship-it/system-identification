@@ -21,6 +21,7 @@ system_identification/amplitude_bounds.py and corrector-mover-bba-notes/sysid-re
 import dataclasses
 import os
 import re
+import shutil
 import sys
 import time
 from datetime import datetime
@@ -354,7 +355,8 @@ class CombinedWorker(QMWorker):
             print(f"Response bounds: {rule}; "
                   f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
                   f"|corrector| <= {s.corrector_limit:g} {self.corrector_unit}, |mover| <= {s.mover_limit_um:g} um; "
-                  f"{s.max_attempts} attempt(s)" + ("" if s.criterion == ab.CRITERION_CHANGE else f", raise <= x{s.max_raise:g}"))
+                  f"{s.max_attempts} attempt(s)" + ("" if s.criterion == ab.CRITERION_CHANGE else f", raise <= x{s.max_raise:g}")
+                  + ("" if s.jump_and_beam_checks else "; no jump / no-beam checks"))
             if not self._ict_available():
                 self.running = False
                 return
@@ -414,6 +416,8 @@ class CombinedWorker(QMWorker):
 
     def _state_beam_check(self, state, settings, sigma_x=None, sigma_y=None):
         """(ok, reason) of one state: the BPM checks (beam_check), then the ICT of the state when that check is on."""
+        if not settings.jump_and_beam_checks:
+            return True, ""
         ok, reason = ab.beam_check(*ab.state_shots(state, self.bpms), settings, sigma_x, sigma_y)
         if ok and settings.ict_check:
             ok, reason = ab.ict_check(state.get_icts(), settings)
@@ -719,10 +723,14 @@ class CombinedWorker(QMWorker):
         if not np.any(upstream) and not np.any(downstream & ~own):
             print(f"  WARNING: {name} was not found in the sequence; every BPM counts as downstream")
         result = None
+        best_below = None  # the complete pair below the target that moved the most (kept if the tries run out)
 
         beam_retakes = 0   # no-beam retakes in a row for this pair (a dip of the beam passes without a pause)
         while self.running:
             settings = self._settings_now()
+            if attempt >= settings.max_attempts and best_below is not None and settings.keep_at_limit:
+                if self._keep_best_below(label, name, axis, index, iteration, files, best_below, attempt, unit):
+                    return
             if attempt >= settings.max_attempts:
                 last = result or {}
                 info = {"decision": ab.SKIP_ATTEMPTS,
@@ -848,7 +856,13 @@ class CombinedWorker(QMWorker):
                 self._set_decision(label, iteration, info)
                 self._finish_actuator(label, iteration, info, measured_now=measured)
                 return
-            ab.move_pair_out(self.output_dir, files.values(), result["decision"], f"try{attempt}")
+            present = [sign for sign in "+-" if os.path.isfile(files[sign])]
+            moved_out = ab.move_pair_out(self.output_dir, [files[sign] for sign in present], result["decision"],
+                                         f"try{attempt}")
+            if (result["decision"] == ab.RETRY_LOW and result.get("max_change") is not None and len(moved_out) == 2
+                    and (best_below is None or result["max_change"] > best_below["result"]["max_change"])):
+                best_below = {"moved": dict(zip(present, moved_out)), "result": result, "amplitude": amplitude,
+                              "attempt": attempt, "plus": plus, "minus": minus, "before": orbit_before}
             if result["skipped"]:
                 info = {"decision": result["decision"], "reason": result["reason"], "attempts": attempt,
                         "amplitude": amplitude, "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"),
@@ -861,6 +875,38 @@ class CombinedWorker(QMWorker):
             self._set_amplitude(index, axis, name, amplitude)
             self._set_decision(label, iteration, {"decision": result["decision"], "reason": result["reason"],
                                                   "attempts": attempt, "next_amplitude": amplitude, "final": False})
+
+    def _keep_best_below(self, label, name, axis, index, iteration, files, best, attempt, unit):
+        """The tries ran out below the target (e.g. the last one read above the limit on the probe): the complete pair
+        that moved the most is put back from rejected_pairs/ and kept, as 'Keep the pair below the target' says
+        (2026-12-10 evening). False if its files cannot be put back."""
+        try:
+            for sign, path in best["moved"].items():
+                shutil.move(path, files[sign])
+        except Exception as exc:
+            print(f"  WARNING: {label}: the pair of try {best['attempt']} could not be put back ({exc})")
+            return False
+        result, amplitude = best["result"], best["amplitude"]
+        reason = (f"{attempt} attempt(s) below the target; the pair of try {best['attempt']} (max |dO| "
+                  f"{result['max_change']:.3g} {self.bpm_unit} at {result.get('max_change_at')}) kept")
+        print(f"  {label}: {ab.ACCEPT_AT_LIMIT} - {reason}")
+        try:
+            ab.append_bpm_table(os.path.join(self.output_dir, ab.BPM_TABLE),
+                                dict(result, decision=ab.ACCEPT_AT_LIMIT, reason=reason), label=label,
+                                iteration=iteration, attempt=best["attempt"], unit=unit, bpm_unit=self.bpm_unit,
+                                plus=best["plus"], minus=best["minus"], before=best["before"])
+        except Exception as exc:
+            print(f"  WARNING: {ab.BPM_TABLE} not written ({exc})")
+        if self.record is not None:
+            self.record.add_event("pair below the target kept", {"actuator": label, "iteration": iteration,
+                                                                 "try": best["attempt"], "amplitude": amplitude})
+        info = {"decision": ab.ACCEPT_AT_LIMIT, "reason": reason, "attempts": attempt, "amplitude": amplitude,
+                "n_ok": result.get("n_ok"), "n_downstream": result.get("n_downstream"),
+                "max_change": result.get("max_change"), "max_change_at": result.get("max_change_at"), "final": True}
+        self._set_amplitude(index, axis, name, amplitude)
+        self._set_decision(label, iteration, info)
+        self._finish_actuator(label, iteration, info, measured_now=True)
+        return True
 
     def _reference_amplitude(self, label, amplitude, room, planes, unit, downstream, sigma_x, sigma_y):
         """First amplitude from the reference response for the lower bound (snr_min x raise_safety), inside the
@@ -1280,11 +1326,7 @@ class MainWindow(CorrectorSysIDWindow):
                               (self.mover_initial_y_input, (s.get("mover_initial_um") or [None, None])[1])):
             if value is not None:
                 widget.setText(f"{float(value):g}")
-        if "initial_amplitude_file" in s:
-            self.amplitude_file_input.setText(s.get("initial_amplitude_file") or "")
-            restored.append("initial_amplitude_file")
-            if s.get("initial_amplitude_file") and not os.path.isfile(s["initial_amplitude_file"]):
-                missing.append(f"the initial amplitudes file {s['initial_amplitude_file']} is not there any more")
+        # the initial amplitudes file is not used on 12/11 (not in the window): a record's file is not restored
         if s.get("niter") is not None:
             self.niter_number.setText(str(s["niter"]))
             restored.append("niter")
@@ -1389,7 +1431,7 @@ class MainWindow(CorrectorSysIDWindow):
 
     # --- response bounds: controls ------------------------------------------------------
     def _add_bounds_controls(self):
-        box = QGroupBox("Response bounds: amplitude from the S/N lower bound and the reading / hardware limits")
+        box = QGroupBox("Response bounds (12/11): raise each actuator until the largest downstream |dO| reaches the target")
         grid = QGridLayout(box)
         grid.setContentsMargins(6, 6, 6, 6)
 
@@ -1411,291 +1453,132 @@ class MainWindow(CorrectorSysIDWindow):
 
         d = ab.BoundsSettings()
         corrector_limit = d.corrector_limit if str(self.corrs_unit).strip() == "A" else 0.0
-        self.bounds_checkbox = QCheckBox("Use response bounds")
-        self.bounds_checkbox.setChecked(True)
-        self.bounds_checkbox.setToolTip("Off: the earlier automatic adjustment to the target orbit excursion.\n"
-                                        "On: each actuator is taken in attempts, judged by the S/N of the downstream "
-                                        "BPMs and the limits (corrector-mover-bba-notes/sysid-requirements-review-1209.md).")
-        self.criterion_combo = QComboBox()
-        self.criterion_combo.addItem("max downstream |dO| >= target", ab.CRITERION_CHANGE)
-        self.criterion_combo.addItem("S/N at a share of downstream", ab.CRITERION_SNR)
-        self.criterion_combo.setToolTip(
-            "How a pair is accepted.\n"
-            "max downstream |dO| (from 12/11): the largest |dO| = |O+ - O-| / 2 (the change from the setting before to "
-            "one side) over the downstream BPMs in the plane the actuator moves (BPMs with a noise value; not the "
-            "mover's own BPM) reaches the target. Below it the amplitude is raised in proportion. The S/N value is "
-            "then only drawn and counted: the BBA keeps the responses at S/N >= 3.\n"
-            "S/N at a share (12/9): the share of those BPMs at S/N >= the lower bound. To be looked at again later.")
         unit_um = ab.UNIT_PER_UM.get(str(self.bpm_unit), 1e-3)
-        self.change_min_spinbox = spin(1000.0 * unit_um, 1e-6, 1e6, 0.1 * 1000.0 * unit_um, 3,
-                                       f"Target of the largest downstream |dO| [{self.bpm_unit}] (1 mm). Can be changed "
-                                       "while running: used from the next pair.")
-        self.change_max_raise_spinbox = spin(d.change_max_raise, 1.1, 1000.0, 1.0, 1,
-                                             "Largest factor from one attempt to the next with the |dO| target.")
-        self.keep_at_limit_checkbox = QCheckBox("Keep the pair below the target (at the limit or the last attempt)")
-        self.keep_at_limit_checkbox.setChecked(d.keep_at_limit)
-        self.keep_at_limit_checkbox.setToolTip(
-            "With the |dO| target only. On (default): when the reading limit (2 mm) or the hardware limit stops the "
-            "raise below the target, the pair is taken at the largest amplitude the limit allows and kept ('accepted: "
-            "below the target, kept'), as is a pair below the target at the last attempt. Every selected BPM's reading "
-            "is recorded either way; the BBA then keeps the responses at S/N >= 3. Off: such an actuator is skipped "
-            "(no column in R).")
-        self.snr_label = QLabel("S/N lower bound (live)")
-        self.snr_min_spinbox = spin(d.snr_min, 0.1, 1000.0, 0.5, 2,
-                                    "Lower bound S/N = |dO| / sigma per BPM. Can be changed while running: used from the next pair.")
-        self.fraction_spinbox = spin(100 * d.fraction_min, 1.0, 100.0, 10.0, 0,
-                                     "Share of the downstream BPMs (plane the actuator moves) that must reach the lower bound. "
-                                     "Can be changed while running.")
+        # Only what the 12/11 method uses is in the window (decisions of 2026-12-10 evening). Fixed, not shown:
+        # accept by the largest downstream |dO| (not the S/N share), a pair below the target at a limit or at the last
+        # try is kept, no jump / no-beam / ICT checks, sigma always measured at START, no first amplitudes from an
+        # earlier folder, no retry of skipped actuators, no noise measurement at the end (_read_bounds_settings).
+        self.change_min_spinbox = spin(
+            1000.0 * unit_um, 1e-6, 1e6, 0.1 * 1000.0 * unit_um, 3,
+            f"A pair is accepted when the largest |dO| = |O+ - O-| / 2 over the downstream BPMs in the plane the actuator "
+            f"moves reaches this [{self.bpm_unit}] (1 mm). The readings of every selected BPM of that pair are recorded; "
+            "the BBA keeps the responses at S/N >= 3. Can be changed while running: used from the next pair.")
+        self.change_max_raise_spinbox = spin(
+            d.change_max_raise, 1.1, 1000.0, 1.0, 1,
+            "Below the target, the next amplitude is the one that gives 1.1 x the target in proportion, but at most this "
+            "many times the last amplitude.")
+        self.max_attempts_spinbox = ispin(d.max_attempts, 1, 20,
+                                          "Pairs (+/-) per actuator. A pair still below the target at the last try is kept.")
         self.reading_limit_spinbox = spin(d.reading_limit, 0.01, 1000.0, 0.1, 3,
-                                          f"Upper bound of |reading| at any selected BPM while an actuator is moved [{self.bpm_unit}].")
-        self.margin_spinbox = spin(d.margin, 0.1, 1.0, 0.05, 2, "Share of the room to the reading limit used for the amplitude.")
+                                          f"Upper bound of |reading| at any selected BPM while an actuator is moved "
+                                          f"[{self.bpm_unit}].")
+        self.margin_spinbox = spin(d.margin, 0.1, 1.0, 0.05, 2,
+                                   "The amplitude may use this share of the room between a reading and the reading limit "
+                                   "(0.8 = 80%).")
         self.corrector_limit_spinbox = spin(corrector_limit, 0.0, 1e6, 0.5, 3,
-                                            f"|corrector setting| limit [{self.corrs_unit}]; both sides of +/- stay inside. 0 = none.")
+                                            f"|corrector setting| limit [{self.corrs_unit}]; both sides of +/- stay inside. "
+                                            "0 = none.")
         self.mover_limit_spinbox = spin(d.mover_limit_um, 0.0, 1e6, 50.0, 1,
                                         "|mover position| limit [um]; both sides of +/- stay inside. 0 = none.")
-        self.max_attempts_spinbox = ispin(d.max_attempts, 1, 20, "Pairs per actuator, accepted or not.")
-        self.max_raise_spinbox = spin(d.max_raise, 1.1, 100.0, 0.5, 1, "Largest factor from one attempt to the next.")
         self.probe_shots_spinbox = ispin(d.probe_shots, 0, 20,
-                                         "Shots read right after each setting; the last one is checked against the reading "
-                                         "limit before recording (0 = no probe).")
-        self.beam_retakes_spinbox = ispin(d.beam_retakes, 0, 10,
-                                          f"On no beam, put the actuator back, wait {d.beam_retake_wait_s:g} s and take the pair "
-                                          f"again this many times before pausing (0 = pause at once). Dips of 1-5 shots "
-                                          f"happen often: 8 in 10 minutes on 11/20 14:30-14:40.")
-        self.noise_file_input = QLineEdit()
-        self.noise_file_input.setPlaceholderText("sigma table CSV (bpm-noise format); empty = measure at START")
-        self.noise_file_button = QPushButton("Browse...")
-        self.noise_file_button.clicked.connect(self._pick_noise_file)
+                                         "Shots read right after each setting, before the state is recorded: when one reads "
+                                         "above the reading limit, the actuator goes back and the amplitude is lowered "
+                                         "(0 = no probe).")
         self.noise_shots_spinbox = ispin(d.noise_shots, 3, 100000,
-                                         "Shots of the noise measurement at START (1800 = 10 min at 3.12 Hz).")
-        self.noise_end_checkbox = QCheckBox("again at the end")
-        self.jump_upstream_spinbox = spin(d.jump_upstream_median, 0.05, 100.0, 0.1, 2,
-                                          "Jump if the median S/N of the upstream BPMs is above this (noise only: about 0.16).")
-        self.jump_sigma_spinbox = spin(d.jump_shot_sigma, 1.0, 1000.0, 1.0, 1,
-                                       "A shot is a jump when it is this many sigma from its state median at many BPMs.")
-        self.beam_fraction_spinbox = spin(100 * d.beam_min_fraction, 1.0, 100.0, 10.0, 0,
-                                          "A shot has beam when this share of the BPMs read (finite, not 0) [%].")
-        self.retry_skipped_checkbox = QCheckBox("Retry actuators skipped earlier")
-        self.ict_checkbox = QCheckBox("No beam: ICT")
-        self.ict_checkbox.setChecked(d.ict_check)
-        self.ict_checkbox.setToolTip("Also no beam when this charge monitor reads below the value on the right (one read "
-                                     "per state, and one after the probe shots). The pair is then taken again as for "
-                                     "the other no-beam checks.\nOn ATF2 the DR ICT BIM:DR:nparticles read 0.29 "
-                                     "(median) and never below 0.115 with beam on 11/19-20; one read of -0.003 came with "
-                                     "the beam there (11/19 18:06), so a single low read is taken again, not paused on.")
-        self.ict_name_combo = QComboBox()
-        self.ict_name_combo.setEditable(True)
-        names = [str(n) for n in getattr(self.interface, "ict_names", []) or []]
-        self.ict_name_combo.addItems(list(dict.fromkeys([d.ict_name] + names)))
-        self.ict_name_combo.setCurrentText(d.ict_name)
-        self.ict_name_combo.setToolTip("Name of the charge monitor as the interface reads it (get_icts).")
-        self.ict_min_spinbox = spin(d.ict_min, -1e9, 1e9, 0.01, 4, "No beam when the ICT reads below this "
-                                    "(in the unit of the PV; DR ICT on 11/19-20: median 0.29, lowest with beam 0.115).")
-        self.beam_scatter_spinbox = spin(d.beam_scatter_max, 3.0, 1000.0, 1.0, 1,
-                                         "No beam when the readings jump around from shot to shot: median over the BPMs of "
-                                         "|shot k+1 - shot k| / (sqrt2 sigma) above this in half of the shot pairs. With beam "
-                                         "it is about 0.5-0.7 (11/19-20: 99% of the pairs below 2), so the smallest value is 3.")
-        self.noise_max_spinbox = spin(d.noise_max, 0.001, 1000.0, 0.05, 3,
-                                      f"Noise measured at START is not used (pause) when the median sigma is above this "
-                                      f"[{self.bpm_unit}]: no beam or unstable beam.")
-        self.reference_folder_input = QLineEdit()
-        self.reference_folder_input.setPlaceholderText(
-            "earlier SysID folder: first amplitude of each actuator from its response, today's noise and orbit "
-            "(empty = initial values)")
-        self.reference_folder_button = QPushButton("Browse...")
-        self.reference_folder_button.clicked.connect(self._pick_reference_folder)
+                                         "Shots of the BPM noise measurement at START: sigma of each BPM for S/N "
+                                         "(1800 = 10 min at 3.12 Hz).")
+        rule = QLabel(f"Below the target at a limit or at the last try, the pair is kept. Every selected BPM is recorded; "
+                      f"the BBA keeps the responses at S/N >= {self.SNR_LINE_CHANGE:g}.")
+        rule.setWordWrap(True)
 
-        noise_box = QWidget()
-        noise_layout = QHBoxLayout(noise_box)
-        noise_layout.setContentsMargins(0, 0, 0, 0)
-        for widget in (self.noise_file_input, self.noise_file_button, QLabel("shots at START:"), self.noise_shots_spinbox,
-                       QLabel(f"median sigma <= [{self.bpm_unit}]"), self.noise_max_spinbox, self.noise_end_checkbox):
-            noise_layout.addWidget(widget, 1 if widget is self.noise_file_input else 0)
-        reference_box = QWidget()
-        reference_layout = QHBoxLayout(reference_box)
-        reference_layout.setContentsMargins(0, 0, 0, 0)
-        reference_layout.addWidget(self.reference_folder_input, 1)
-        reference_layout.addWidget(self.reference_folder_button)
-
-        self.max_raise_label = QLabel("Max raise (x), S/N")
         rows = (
-            (self.bounds_checkbox, None, "Accept when", self.criterion_combo,
-             f"Target max |dO| [{self.bpm_unit}] (live)", self.change_min_spinbox),
-            (self.snr_label, self.snr_min_spinbox, "Fraction of downstream [%] (live)", self.fraction_spinbox,
-             "Max raise (x), |dO|", self.change_max_raise_spinbox),
-            (QLabel(f"BPM reading limit [{self.bpm_unit}]"), self.reading_limit_spinbox, "Margin", self.margin_spinbox,
-             "Max attempts", self.max_attempts_spinbox),
-            (QLabel(f"Corrector |setting| limit [{self.corrs_unit}]"), self.corrector_limit_spinbox,
-             "Mover |position| limit [um]", self.mover_limit_spinbox, self.max_raise_label, self.max_raise_spinbox),
-            (QLabel("Jump: upstream median S/N >"), self.jump_upstream_spinbox, "Jump: shot off by [sigma]",
-             self.jump_sigma_spinbox, "Beam: BPMs reading [%]", self.beam_fraction_spinbox),
+            (f"Accept at max downstream |dO| [{self.bpm_unit}] (live)", self.change_min_spinbox,
+             "Raise per try at most (x)", self.change_max_raise_spinbox, "Tries per actuator", self.max_attempts_spinbox),
+            (f"BPM reading limit [{self.bpm_unit}]", self.reading_limit_spinbox, "Margin to the limit", self.margin_spinbox,
+             "Probe shots", self.probe_shots_spinbox),
+            (f"Corrector |setting| limit [{self.corrs_unit}]", self.corrector_limit_spinbox,
+             "Mover |position| limit [um]", self.mover_limit_spinbox, "Noise at START: shots", self.noise_shots_spinbox),
         )
         for r, row in enumerate(rows):
-            col = 0
-            for item in row:
-                if item is None:
-                    col += 1
-                    continue
+            for col, item in enumerate(row):
                 grid.addWidget(QLabel(item) if isinstance(item, str) else item, r, col)
-                col += 1
-        grid.addWidget(QLabel("Noise sigma"), len(rows), 0)
-        grid.addWidget(noise_box, len(rows), 1, 1, 5)
-        grid.addWidget(QLabel("Probe shots"), len(rows) + 1, 0)
-        grid.addWidget(self.probe_shots_spinbox, len(rows) + 1, 1)
-        grid.addWidget(QLabel("No beam: shot-to-shot >"), len(rows) + 1, 2)
-        grid.addWidget(self.beam_scatter_spinbox, len(rows) + 1, 3)
-        grid.addWidget(QLabel("then take again before pausing"), len(rows) + 1, 4)
-        grid.addWidget(self.beam_retakes_spinbox, len(rows) + 1, 5)
-        grid.addWidget(self.retry_skipped_checkbox, len(rows) + 2, 0, 1, 2)
-        grid.addWidget(self.keep_at_limit_checkbox, len(rows) + 4, 0, 1, 3)
-        grid.addWidget(self.ict_checkbox, len(rows) + 2, 2)
-        ict_box = QWidget()
-        ict_layout = QHBoxLayout(ict_box)
-        ict_layout.setContentsMargins(0, 0, 0, 0)
-        ict_layout.addWidget(self.ict_name_combo, 1)
-        ict_layout.addWidget(QLabel("reads below"))
-        grid.addWidget(ict_box, len(rows) + 2, 3, 1, 2)
-        grid.addWidget(self.ict_min_spinbox, len(rows) + 2, 5)
-        grid.addWidget(QLabel("First amplitudes from"), len(rows) + 3, 0)
-        grid.addWidget(reference_box, len(rows) + 3, 1, 1, 4)
+        grid.addWidget(rule, len(rows), 0, 1, 5)
         self.plot_window_button = QPushButton("Plot in own window")
         self.plot_window_button.setToolTip("Opens the monitor plot in a separate window that follows every judged pair "
                                            "(for a small screen). Double-clicking the plot does the same.")
         self.plot_window_button.clicked.connect(self._open_live_plot_window)
-        grid.addWidget(self.plot_window_button, len(rows) + 3, 5)
+        grid.addWidget(self.plot_window_button, len(rows), 5)
 
-        self.snr_min_spinbox.valueChanged.connect(self._live_bounds_changed)
-        self.fraction_spinbox.valueChanged.connect(self._live_bounds_changed)
         self.change_min_spinbox.valueChanged.connect(self._live_bounds_changed)
-        self.bounds_checkbox.toggled.connect(self._refresh_bounds_enabled)
-        self.criterion_combo.currentIndexChanged.connect(self._criterion_changed)
         self.bounds_group = box
         options = self.options_grid
         options.addWidget(box, options.rowCount(), 0, 1, max(options.columnCount(), 1))
-        self._criterion_changed()
         self._refresh_bounds_enabled()
 
-    # S/N drawn with the |dO| target: the BBA keeps the responses at S/N >= 3 (2026-12-10)
+    # S/N line in the monitor: the BBA keeps the responses at S/N >= 3 (2026-12-10)
     SNR_LINE_CHANGE = 3.0
 
-    def _criterion(self):
-        return self.criterion_combo.currentData() or ab.CRITERION_CHANGE
-
-    def _criterion_changed(self, *_):
-        """With the |dO| target the S/N value is a line in the monitor (default 3, as the BBA cut), with the S/N
-        criterion it is the lower bound (default 1). The value is swapped only while it is still the other default."""
-        change = self._criterion() == ab.CRITERION_CHANGE
-        self.snr_label.setText("S/N line, shown (live)" if change else "S/N lower bound (live)")
-        value = self.snr_min_spinbox.value()
-        if change and abs(value - ab.BoundsSettings.snr_min) < 1e-9:
-            self.snr_min_spinbox.setValue(self.SNR_LINE_CHANGE)
-        elif not change and abs(value - self.SNR_LINE_CHANGE) < 1e-9:
-            self.snr_min_spinbox.setValue(ab.BoundsSettings.snr_min)
-        if self.bounds_checkbox.isChecked():
-            for widget, on in ((self.change_min_spinbox, change), (self.change_max_raise_spinbox, change),
-                               (self.keep_at_limit_checkbox, change),
-                               (self.fraction_spinbox, not change), (self.max_raise_spinbox, not change),
-                               (self.max_raise_label, not change)):
-                widget.setEnabled(on)
-
     # the controls of the earlier method that the bounds do not use: the auto-adjust factor (clip 0.8 ... 2.0, one step
-    # x0.84 ... x1.80) and the target orbit excursion. With the bounds the amplitude comes from the S/N lower bound and
-    # the reading / hardware limits, and one step is at most Max raise.
+    # x0.84 ... x1.80) and the target orbit excursion. With the bounds the amplitude comes from the |dO| target and the
+    # reading / hardware limits, and one step is at most 'Raise per try'.
     EARLIER_METHOD_CONTROLS = ("amplitude_scale_label", "amplitude_min_scale_spinbox", "amplitude_max_scale_spinbox",
                                "excursion_label", "horizontal_excursion_label", "horizontal_excursion_spinbox",
                                "vertical_excursion_label", "vertical_excursion_spinbox")
 
     def _refresh_bounds_enabled(self, *_):
-        on = self.bounds_checkbox.isChecked()
-        for widget in self.bounds_group.findChildren(QWidget):
-            if widget is not self.bounds_checkbox:
-                widget.setEnabled(on)
-        if on and hasattr(self, "criterion_combo"):
-            self._criterion_changed()
+        """The bounds are always used (12/11): the controls of the earlier method and the initial amplitudes file are
+        greyed out and not shown (decision of 2026-12-10 evening: only what is used is in the window)."""
         for name in self.EARLIER_METHOD_CONTROLS:
             widget = getattr(self, name, None)
             if widget is not None:
-                widget.setEnabled(not on)
+                widget.setEnabled(False)
+                widget.setVisible(False)
+        for name in ("amplitude_scale_label", "amplitude_file_label"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setVisible(False)
+        for name in ("amplitude_min_scale_spinbox", "amplitude_file_input"):  # the rows that hold them
+            widget = getattr(self, name, None)
+            if widget is not None and widget.parentWidget() is not None:
+                widget.parentWidget().setVisible(False)
         self._refresh_amplitude_step_label()
 
+    def _read_amplitude_settings(self):
+        """No initial amplitudes file on 12/11 (not in the window): every actuator starts from the common values."""
+        self.amplitude_file_input.setText("")
+        return super()._read_amplitude_settings()
+
     def _refresh_amplitude_step_label(self, *_):
-        checkbox = getattr(self, "bounds_checkbox", None)
-        if checkbox is not None and checkbox.isChecked():
-            self.amplitude_step_label.setText("(not used with response bounds: one step is at most Max raise below)")
+        if getattr(self, "bounds_group", None) is not None:
+            self.amplitude_step_label.setText("(not used with response bounds: one step is at most 'Raise per try' below)")
             return
         super()._refresh_amplitude_step_label()
 
-    def _pick_noise_file(self):
-        start = self.noise_file_input.text().strip() or self.working_directory_input.text().strip() or self.cwd
-        filename, _ = QFileDialog.getOpenFileName(self, "BPM noise table", os.path.expanduser(start),
-                                                  "CSV (*.csv);;All files (*)")
-        if filename:
-            self.noise_file_input.setText(filename)
-
-    def _pick_reference_folder(self):
-        start = self.reference_folder_input.text().strip() or self.working_directory_input.text().strip() or self.cwd
-        folder = QFileDialog.getExistingDirectory(self, "Earlier SysID folder (response for the first amplitudes)",
-                                                  os.path.expanduser(start))
-        if folder:
-            self.reference_folder_input.setText(folder)
-
     def _live_bounds_changed(self, *_):
-        snr_min, fraction = self.snr_min_spinbox.value(), self.fraction_spinbox.value() / 100.0
         change = self.change_min_spinbox.value()
         worker = self.worker
         if worker is not None and getattr(worker, "bounds", None) is not None:
-            worker.set_live_bounds(snr_min=snr_min, fraction_min=fraction, change_min=change)
-            if worker.bounds.criterion == ab.CRITERION_CHANGE:
-                print(f"Changed while running: target max |dO| {change:g} {self.bpm_unit}, S/N line {snr_min:g} "
-                      f"(used from the next pair)")
-            else:
-                print(f"Lower bound changed while running: S/N >= {snr_min:g} at {fraction:.0%} of the downstream BPMs "
-                      f"(used from the next pair)")
+            worker.set_live_bounds(change_min=change)
+            print(f"Changed while running: target max |dO| {change:g} {self.bpm_unit} (used from the next pair)")
 
     def _read_bounds_settings(self):
-        """BoundsSettings from the controls, or None when the bounds are off; False (after a message) if unusable."""
-        if not self.bounds_checkbox.isChecked():
-            self._bounds_settings, self._noise_file, self._reference_folder = None, "", ""
-            return True
-        path = os.path.expanduser(os.path.expandvars(self.noise_file_input.text().strip()))
-        if path:
-            try:
-                ab.NoiseTable.from_csv(path, self.bpm_unit)
-            except Exception as exc:
-                QMessageBox.critical(self, "BPM noise table", f"Could not read\n{path}\n\n{exc}")
-                return False
-        self._noise_file = path
-        reference = os.path.expanduser(os.path.expandvars(self.reference_folder_input.text().strip()))
-        if reference and not os.path.isdir(reference):
-            QMessageBox.critical(self, "First amplitudes", f"Not a folder:\n{reference}")
-            return False
-        self._reference_folder = reference
-        ict_name = self.ict_name_combo.currentText().strip()
-        if self.ict_checkbox.isChecked() and not ict_name:
-            QMessageBox.critical(self, "No beam: ICT", "Give the name of the charge monitor, or untick 'No beam: ICT'.")
-            return False
+        """BoundsSettings of the 12/11 method from the controls (always True). The rules that are not in the window are
+        fixed here: see _add_bounds_controls."""
+        self._noise_file, self._reference_folder = "", ""
         self._bounds_settings = ab.BoundsSettings(
-            criterion=self._criterion(), change_min=self.change_min_spinbox.value(),
-            change_max_raise=self.change_max_raise_spinbox.value(), keep_at_limit=self.keep_at_limit_checkbox.isChecked(),
-            snr_min=self.snr_min_spinbox.value(), fraction_min=self.fraction_spinbox.value() / 100.0,
+            criterion=ab.CRITERION_CHANGE, change_min=self.change_min_spinbox.value(),
+            change_max_raise=self.change_max_raise_spinbox.value(), keep_at_limit=True, snr_min=self.SNR_LINE_CHANGE,
             reading_limit=self.reading_limit_spinbox.value(), margin=self.margin_spinbox.value(),
             corrector_limit=self.corrector_limit_spinbox.value(), mover_limit_um=self.mover_limit_spinbox.value(),
-            max_attempts=self.max_attempts_spinbox.value(), max_raise=self.max_raise_spinbox.value(),
-            jump_upstream_median=self.jump_upstream_spinbox.value(), jump_shot_sigma=self.jump_sigma_spinbox.value(),
-            beam_min_fraction=self.beam_fraction_spinbox.value() / 100.0, probe_shots=self.probe_shots_spinbox.value(),
-            beam_scatter_max=self.beam_scatter_spinbox.value(), noise_max=self.noise_max_spinbox.value(),
-            beam_retakes=self.beam_retakes_spinbox.value(),
-            retry_skipped=self.retry_skipped_checkbox.isChecked(), noise_shots=self.noise_shots_spinbox.value(),
-            noise_at_end=self.noise_end_checkbox.isChecked(),
-            ict_check=self.ict_checkbox.isChecked(), ict_name=ict_name or ab.BoundsSettings.ict_name,
-            ict_min=self.ict_min_spinbox.value(),
-            check_frozen=not getattr(self.interface, "is_simulation", False))
+            max_attempts=self.max_attempts_spinbox.value(), probe_shots=self.probe_shots_spinbox.value(),
+            noise_shots=self.noise_shots_spinbox.value(), jump_and_beam_checks=False, ict_check=False,
+            retry_skipped=False, noise_at_end=False, check_frozen=not getattr(self.interface, "is_simulation", False))
         self._tag_folder_with_snr()
         return True
 
     def _tag_folder_with_snr(self):
-        """A new data folder gets the S/N lower bound at START at the end of its name (..._Orbit_SN1.5). A folder that
-        already holds files (a resumed run) keeps its name; a lower bound changed while running is in the record."""
+        """A new data folder gets the target at START at the end of its name (..._Orbit_dO1mm). A folder that already
+        holds files (a resumed run) keeps its name; a target changed while running is in the record."""
         text = self.working_directory_input.text().strip()
         if not text or self._bounds_settings is None:
             return
@@ -1709,39 +1592,18 @@ class MainWindow(CorrectorSysIDWindow):
             self.working_directory_input.setText(tagged)
             print(f"Data folder: {tagged} (acceptance at START in the name)")
 
-    def _restore_bounds_controls(self, settings, noise_file, reference_folder=None):
-        self.bounds_checkbox.setChecked(settings is not None)
+    def _restore_bounds_controls(self, settings, noise_file=None, reference_folder=None):
+        """The numbers of an earlier record that are in the window; the fixed rules stay as they are."""
         if not settings:
             return
-        # a record from before 2026-12-10 has no criterion: it was the S/N one
-        index = self.criterion_combo.findData(settings.get("criterion") or ab.CRITERION_SNR)
-        if index >= 0:
-            self.criterion_combo.setCurrentIndex(index)
-        for widget, key, scale in ((self.snr_min_spinbox, "snr_min", 1), (self.fraction_spinbox, "fraction_min", 100),
-                                   (self.change_min_spinbox, "change_min", 1),
-                                   (self.change_max_raise_spinbox, "change_max_raise", 1),
-                                   (self.reading_limit_spinbox, "reading_limit", 1), (self.margin_spinbox, "margin", 1),
-                                   (self.corrector_limit_spinbox, "corrector_limit", 1),
-                                   (self.mover_limit_spinbox, "mover_limit_um", 1),
-                                   (self.max_attempts_spinbox, "max_attempts", 1), (self.max_raise_spinbox, "max_raise", 1),
-                                   (self.jump_upstream_spinbox, "jump_upstream_median", 1),
-                                   (self.jump_sigma_spinbox, "jump_shot_sigma", 1),
-                                   (self.beam_fraction_spinbox, "beam_min_fraction", 100),
-                                   (self.probe_shots_spinbox, "probe_shots", 1), (self.noise_shots_spinbox, "noise_shots", 1),
-                                   (self.beam_scatter_spinbox, "beam_scatter_max", 1), (self.noise_max_spinbox, "noise_max", 1),
-                                   (self.beam_retakes_spinbox, "beam_retakes", 1),
-                                   (self.ict_min_spinbox, "ict_min", 1)):
+        for widget, key in ((self.change_min_spinbox, "change_min"), (self.change_max_raise_spinbox, "change_max_raise"),
+                            (self.reading_limit_spinbox, "reading_limit"), (self.margin_spinbox, "margin"),
+                            (self.corrector_limit_spinbox, "corrector_limit"),
+                            (self.mover_limit_spinbox, "mover_limit_um"), (self.max_attempts_spinbox, "max_attempts"),
+                            (self.probe_shots_spinbox, "probe_shots"), (self.noise_shots_spinbox, "noise_shots")):
             if settings.get(key) is not None:
-                value = settings[key] * scale
+                value = settings[key]
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
-        self.retry_skipped_checkbox.setChecked(bool(settings.get("retry_skipped")))
-        self.keep_at_limit_checkbox.setChecked(bool(settings.get("keep_at_limit", ab.BoundsSettings().keep_at_limit)))
-        self.noise_end_checkbox.setChecked(bool(settings.get("noise_at_end")))
-        self.ict_checkbox.setChecked(bool(settings.get("ict_check")))
-        if settings.get("ict_name"):
-            self.ict_name_combo.setCurrentText(str(settings["ict_name"]))
-        self.noise_file_input.setText(noise_file or "")
-        self.reference_folder_input.setText(reference_folder or "")
 
     # --- response bounds: monitor ---------------------------------------------------------
     def _on_beam_lost(self, reason):

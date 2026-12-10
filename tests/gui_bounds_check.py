@@ -1,15 +1,16 @@
 """Open the combined SysID window offscreen and go through the response-bounds parts of it (2026-12-09).
 
-  - the bounds controls are there and give a BoundsSettings (check_frozen off in simulation)
-  - the record of a simulated run (tests/sim_bounded_sysid.py) is read back into the controls, with the decisions summary
-  - a change of the live S/N while a worker exists reaches the worker
-  - the monitor plot is drawn for a pair with a jump and for an accepted pair (PNG files)
-  - the no-beam message changes the window title
+  - only the fields of the 12/11 method are in the window (2026-12-10 evening) and they give its BoundsSettings
+    (1 mm, kept below the target, no jump / no-beam checks; check_frozen off in simulation)
+  - the record of a simulated run is read back into the controls, with the decisions summary
+  - a change of the live target while a worker exists reaches the worker
+  - the monitor plot is drawn for a first try and for an accepted pair (PNG files)
+  - the no-beam message changes the window title (kept for the worker code; not raised on 12/11)
 
-Run from system-identification/:
+Run from system-identification/ with a 1 mm folder of tests/sim_gui_launcher.py --actuators all:
     QT_QPA_PLATFORM=offscreen ../venv/bin/python tests/gui_bounds_check.py SIM_FOLDER OUT_DIR
 """
-import dataclasses
+import glob
 import json
 import os
 import sys
@@ -50,82 +51,46 @@ def main(sim_folder, out_dir):
         results.append(ok)
         print(f"{'OK ' if ok else 'BAD'} {name}" + (f": {detail}" if detail else ""))
 
-    check("bounds controls present", hasattr(window, "bounds_group") and window.bounds_checkbox.isChecked())
+    # 2026-12-10 evening: only the 12/11 method is in the window
+    check("bounds panel present", hasattr(window, "bounds_group"))
+    gone = [name for name in ("bounds_checkbox", "criterion_combo", "snr_min_spinbox", "fraction_spinbox",
+                              "keep_at_limit_checkbox", "max_raise_spinbox", "jump_upstream_spinbox", "jump_sigma_spinbox",
+                              "beam_fraction_spinbox", "beam_scatter_spinbox", "beam_retakes_spinbox", "noise_max_spinbox",
+                              "noise_end_checkbox", "noise_file_input", "retry_skipped_checkbox", "ict_checkbox",
+                              "reference_folder_input") if hasattr(window, name)]
+    check("controls of the rules not used on 12/11 are not in the window", not gone, ", ".join(gone))
+    labels = [w.text() for w in window.bounds_group.findChildren(gui.QLabel)]
+    check("fields left: target, raise, tries, reading limit, margin, probe, limits, noise shots",
+          all(any(text in label for label in labels) for text in
+              ("Accept at max downstream |dO|", "Raise per try at most", "Tries per actuator", "BPM reading limit",
+               "Margin to the limit", "Probe shots", "Corrector |setting| limit", "Mover |position| limit",
+               "Noise at START: shots")), " | ".join(labels))
     check("corrector limit default (unit not A -> 0)", window.corrector_limit_spinbox.value() == 0.0,
           f"unit {window.corrs_unit!r}, limit {window.corrector_limit_spinbox.value()}")
     ok = window._read_bounds_settings()
     s = window._bounds_settings
-    check("settings from the controls", ok is True and isinstance(s, ab.BoundsSettings) and s.check_frozen is False,
-          f"snr_min {s.snr_min}, fraction {s.fraction_min}, reading {s.reading_limit}, probe {s.probe_shots}")
-    window.reference_folder_input.setText(sim_folder)
-    window.beam_scatter_spinbox.setValue(7.0)
-    window._read_bounds_settings()
-    check("no-beam and first-amplitude fields", window._bounds_settings.beam_scatter_max == 7.0
-          and window._bounds_settings.noise_max == ab.BoundsSettings().noise_max
-          and window._bounds_settings.probe_shots == 3 and window._reference_folder == sim_folder,
-          f"scatter {window._bounds_settings.beam_scatter_max}, reference {window._reference_folder}")
-    window.reference_folder_input.setText(os.path.join(sim_folder, "not_there"))
-    check("a reference folder that does not exist stops START", window._read_bounds_settings() is False
-          and messages and messages[-1][0] == "First amplitudes")
-    window.reference_folder_input.setText("")
-    window.beam_scatter_spinbox.setValue(ab.BoundsSettings().beam_scatter_max)
-    window.bounds_checkbox.setChecked(False)
-    window._read_bounds_settings()
-    check("bounds off -> earlier method", window._bounds_settings is None
-          and not window.snr_min_spinbox.isEnabled() and window.amplitude_max_scale_spinbox.isEnabled()
-          and "one step" in window.amplitude_step_label.text())
-    window.bounds_checkbox.setChecked(True)
-    check("bounds on -> auto-adjust factor (0.8 ... 2.0) and target excursion greyed out",
-          not window.amplitude_max_scale_spinbox.isEnabled() and not window.horizontal_excursion_spinbox.isEnabled()
-          and "not used" in window.amplitude_step_label.text(), window.amplitude_step_label.text())
-
-    # 2026-12-09: "No beam: shot-to-shot" at 1 stopped ordinary beam; the field does not go below 3
-    window.beam_scatter_spinbox.setValue(1.0)
-    check("no-beam shot-to-shot limit cannot go below 3", window.beam_scatter_spinbox.value() == 3.0,
-          f"set 1 -> {window.beam_scatter_spinbox.value():g}")
-    window.beam_scatter_spinbox.setValue(7.0)
-
-    # 2026-12-09: the DR ICT as one more no-beam check (off by default), the S/N lower bound in a new folder's name
-    check("ICT check off by default", not window.ict_checkbox.isChecked()
-          and window.ict_name_combo.currentText() == "BIM:DR:nparticles")
-    window.ict_checkbox.setChecked(True)
-    window.ict_min_spinbox.setValue(0.1)
-    window._read_bounds_settings()
-    check("ICT fields reach the settings", window._bounds_settings.ict_check and window._bounds_settings.ict_min == 0.1
-          and window._bounds_settings.ict_name == "BIM:DR:nparticles")
-    window.ict_name_combo.setCurrentText("")
-    check("ICT on without a name stops START", window._read_bounds_settings() is False
-          and messages[-1][0] == "No beam: ICT")
-    window.ict_name_combo.setCurrentText("BIM:DR:nparticles")
-    window.ict_checkbox.setChecked(False)
-    window.ict_min_spinbox.setValue(ab.BoundsSettings().ict_min)
+    check("settings: 1 mm, kept below the target, no jump / no-beam / ICT, S/N line 3, sigma measured at START",
+          ok is True and isinstance(s, ab.BoundsSettings) and s.criterion == ab.CRITERION_CHANGE and s.change_min == 1.0
+          and s.keep_at_limit is True and s.jump_and_beam_checks is False and s.ict_check is False and s.snr_min == 3.0
+          and s.retry_skipped is False and s.noise_at_end is False and s.check_frozen is False
+          and window._noise_file == "" and window._reference_folder == "",
+          f"target {s.change_min}, raise x{s.change_max_raise}, tries {s.max_attempts}, reading {s.reading_limit}, "
+          f"probe {s.probe_shots}")
+    check("earlier method (auto-adjust factor 0.8 ... 2.0, target excursion) and initial amplitudes file not shown",
+          not window.amplitude_max_scale_spinbox.isEnabled() and not window.amplitude_max_scale_spinbox.isVisible()
+          and not window.horizontal_excursion_spinbox.isVisible() and not window.amplitude_file_input.isVisible()
+          and window.initial_hkick_settings.isVisible())
+    window.amplitude_file_input.setText(os.path.join(sim_folder, "not_used.csv"))
+    check("an initial amplitudes file is not used", window._read_amplitude_settings() is True
+          and window._amplitude_file == "" and window._amplitude_overrides == {})
     new_folder = os.path.join(out_dir, "SIM_new_folder_Orbit")
     window.working_directory_input.setText(new_folder)
-    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_SNR))
-    window.snr_min_spinbox.setValue(1.5)
     window._read_bounds_settings()
-    renamed = window.working_directory_input.text()
-    window.snr_min_spinbox.setValue(2.0)
-    window._read_bounds_settings()
-    check("a new folder gets the S/N lower bound in its name (S/N method)", renamed == new_folder + "_SN1.5"
-          and window.working_directory_input.text() == new_folder + "_SN2", f"{renamed} -> "
-          f"{window.working_directory_input.text()}")
-    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_CHANGE))
-    window._read_bounds_settings()
-    check("... and the |dO| target with the 1 mm method (S/N line 3)",
-          window.working_directory_input.text() == new_folder + "_dO1mm" and window._bounds_settings.criterion ==
-          ab.CRITERION_CHANGE and window.snr_min_spinbox.value() == 2.0, window.working_directory_input.text())
-    check("'Keep the pair below the target' is on by default and reaches the settings",
-          window.keep_at_limit_checkbox.isChecked() and window._bounds_settings.keep_at_limit is True)
-    window.snr_min_spinbox.setValue(1.0)
-    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_SNR))
-    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(ab.CRITERION_CHANGE))
-    check("switching to the 1 mm method puts the S/N line at 3", window.snr_min_spinbox.value() == 3.0,
-          str(window.snr_min_spinbox.value()))
+    check("a new folder gets the |dO| target in its name", window.working_directory_input.text() == new_folder + "_dO1mm",
+          window.working_directory_input.text())
     window.working_directory_input.setText(sim_folder)
     window._read_bounds_settings()
     check("a folder with data keeps its name", window.working_directory_input.text() == sim_folder)
-    window.snr_min_spinbox.setValue(ab.BoundsSettings().snr_min)
 
     # small screen (2026-12-09): the options scroll and the plot keeps its height; the plot opens in its own window
     window.resize(1280, 720)
@@ -145,33 +110,27 @@ def main(sim_folder, out_dir):
     text = window._restore_settings(record)
     print("   restore message: " + text.replace("\n", " | "))
     rb = record["settings"]["response_bounds"]
-    check("record read back into the controls", abs(window.snr_min_spinbox.value() - rb["snr_min"]) < 1e-9
+    check("record read back into the controls", abs(window.change_min_spinbox.value() - rb["change_min"]) < 1e-9
           and abs(window.corrector_limit_spinbox.value() - rb["corrector_limit"]) < 1e-3
-          and "Response bounds:" in text)
+          and window.max_attempts_spinbox.value() == rb["max_attempts"] and "Response bounds:" in text)
     window._read_bounds_settings()  # as START does
 
     worker = gui.CombinedWorker(itf, None, ["ZH7X", "ZV10X"], list(record["settings"]["bpms"]), np.ones(2) * 0.136,
                                 np.ones(2) * 0.136, 0.5, 0.5, 0.0, 0.0, 1, sim_folder, corrector_unit="gauss*m",
                                 bpm_unit="mm", record=None, bounds=window._bounds_settings)
     worker.noise = ab.NoiseTable.from_csv(ab.newest_noise_table(sim_folder))
-    worker.bounds = dataclasses.replace(window._bounds_settings, ict_check=True, ict_name="BIM:DR:nparticles")
-    errors = []
-    worker.error.connect(errors.append)
-    check("an ICT the interface does not read stops at START", worker._ict_available() is False
-          and "not read by this interface" in worker._abort_reason, worker._abort_reason[:120])
-    worker.bounds, worker._abort_reason = window._bounds_settings, ""
     worker.bounds_report.connect(window._on_bounds_report)
     window.worker = worker
-    window.snr_min_spinbox.setValue(3.0)
-    check("live S/N reaches the worker", worker._settings_now().snr_min == 3.0)
-    window.snr_min_spinbox.setValue(rb["snr_min"])
+    window.change_min_spinbox.setValue(0.8)
+    check("live target reaches the worker", worker._settings_now().change_min == 0.8)
+    window.change_min_spinbox.setValue(rb["change_min"])
     worker._live = {}
 
     bpms = worker.bpms
     seq = worker._sequence
     rejected = os.path.join(sim_folder, ab.REJECTED_FOLDER)
-    cases = (("ZH7X", 0.136, os.path.join(rejected, "DATA_ZH7X_p0000_try1_jump.pkl"),
-              os.path.join(rejected, "DATA_ZH7X_m0000_try1_jump.pkl"), "jump"),
+    first_plus = sorted(glob.glob(os.path.join(rejected, "DATA_ZH7X_p0000_try1_*.pkl")))[0]
+    cases = (("ZH7X", 0.136, first_plus, first_plus.replace("_p0000_", "_m0000_"), "first_try"),
              ("ZV10X", None, os.path.join(sim_folder, "DATA_ZV10X_p0000.pkl"),
               os.path.join(sim_folder, "DATA_ZV10X_m0000.pkl"), "accepted"))
     for name, amplitude, plus_file, minus_file, tag in cases:
@@ -200,6 +159,35 @@ def main(sim_folder, out_dir):
         texts = [t.get_text() for t in window.plot_widget.figure.axes[0].texts]
         check(f"amplitude in the upper right of the plot ({name})", any(t.startswith("+/-") for t in texts), str(texts))
     window.grab().save(os.path.join(out_dir, "window.png"))
+    window.bounds_group.grab().save(os.path.join(out_dir, "bounds_panel.png"))
+
+    # 2026-12-10 evening: the tries ran out below the target (the last one over the limit on the probe): the complete
+    # pair that moved the most is put back from rejected_pairs/ and kept
+    keep_dir = os.path.join(out_dir, "keep_best_below")
+    import shutil
+    shutil.rmtree(keep_dir, ignore_errors=True)
+    os.makedirs(os.path.join(keep_dir, ab.REJECTED_FOLDER))
+    keeper = gui.CombinedWorker(itf, None, ["ZV10X"], bpms, np.ones(1) * 0.136, np.ones(1) * 0.136, 0.5, 0.5, 0.0, 0.0,
+                                1, keep_dir, corrector_unit="gauss*m", bpm_unit="mm", record=None,
+                                bounds=window._bounds_settings)
+    files = {sign: keeper._file("ZV10X", None, sign, 0) for sign in "+-"}
+    moved = {}
+    for sign, path in files.items():
+        moved[sign] = os.path.join(keep_dir, ab.REJECTED_FOLDER, os.path.basename(path).replace(".pkl", "_try2_below.pkl"))
+        open(moved[sign], "w").write("pair of try 2")
+    fake = {"decision": ab.RETRY_LOW, "max_change": 0.45, "max_change_at": "MQD4BFF:y", "names": bpms,
+            "d_o": {p: np.zeros(len(bpms)) for p in "xy"}, "sigma": {p: np.ones(len(bpms)) for p in "xy"},
+            "snr": {p: np.zeros(len(bpms)) for p in "xy"}, "upstream": np.zeros(len(bpms), bool),
+            "downstream": np.ones(len(bpms), bool), "own": np.zeros(len(bpms), bool), "planes": ["y"]}
+    zeros = {p: np.zeros(len(bpms)) for p in "xy"}
+    best = {"moved": moved, "result": fake, "amplitude": 0.0851, "attempt": 2, "plus": zeros, "minus": zeros,
+            "before": zeros}
+    keeper._total_steps, keeper._pause_after_measurement = 1, lambda *_: None
+    kept = keeper._keep_best_below("ZV10X", "ZV10X", None, 0, 0, files, best, 3, "gauss*m")
+    outcome = keeper.outcomes[-1] if keeper.outcomes else ()
+    check("tries used up below the target: the pair that moved the most is kept", kept and all(os.path.isfile(f) for f in
+          files.values()) and not any(os.path.isfile(f) for f in moved.values()) and outcome[2] == ab.ACCEPT_AT_LIMIT
+          and abs(keeper.vkicks[0] - 0.0851) < 1e-12, str(outcome[:4]))
 
     window._on_beam_lost("ZV10X: no beam on the probe")
     check("no-beam message and title", "[PAUSED: no beam]" in window.windowTitle() and messages

@@ -98,6 +98,20 @@ def test_upstream_movement_is_a_jump():
     assert r["upstream_median_snr"] > 0.5
 
 
+def test_window_of_12_11_has_no_jump_or_beam_checks():
+    """2026-12-10 evening: the window turns the jump / no-beam checks off; the pair is judged by the |dO| target only."""
+    off = ab.BoundsSettings(criterion=ab.CRITERION_CHANGE, jump_and_beam_checks=False)
+    r = judge([0.02, 0.03, 0.02, 0.03, 0.02, 0.015, 0.002, 0.001], settings=off)
+    assert r["decision"] == ab.RETRY_LOW  # an upstream movement is not a jump any more
+    z = np.zeros((10, 8))
+    r = judge([0, 0, 0, 1.2, 0.3, 0, 0, 0], settings=off, shots={"+": (z, z), "-": (z, z)})
+    assert r["decision"] == ab.ACCEPT  # shots without beam are not looked at
+    assert ab.probe_beam_check(z, z, SIGMA, SIGMA, None, None, np.zeros(8, bool), off) == (True, "")
+    table = ab.NoiseTable(sigma_x=dict(zip(NAMES, [5.0] * 8)), sigma_y=dict(zip(NAMES, [5.0] * 8)), source="test")
+    assert ab.noise_check(table, NAMES, off) == (True, "")
+    assert not ab.noise_check(table, NAMES, ab.BoundsSettings())[0]
+
+
 def test_jump_shots_and_beam():
     rng = np.random.default_rng(1)
     s = ab.BoundsSettings()

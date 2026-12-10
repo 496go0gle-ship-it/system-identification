@@ -5,11 +5,13 @@ What it sets up (the same model as tests/sim_bounded_sysid.py):
     10 shots per state; BPM noise BPM by BPM as in the 11/20 14:30-14:40 table
     (corrector-mover-bba-notes/bpm-noise/bpm-1450-1500.csv, see RealNoise in sim_bounded_sysid.py), or with
     --model-noise (or without that file) beam jitter 0.1 and BPM resolution 10 um at every BPM
-  - a simulated DR ICT (BIM:DR:nparticles, about 0.29; near 0 while the beam is stopped) for 'No beam: ICT'
+  - a simulated DR ICT (BIM:DR:nparticles, about 0.29; near 0 while the beam is stopped)
   - the SysID window with the 24 BPMs, 6 correctors and 2 movers selected, Niter 1, first amplitude 0.136 G*m
     (= 10 mA) and 100 um, Corrector limit 68 G*m (= 5 A), noise shots 300 (short, for the simulation)
   - a second small window "Simulated beam" with buttons: stop the beam (readings jump around / read 0),
-    bring it back, add a beam jump to the next recorded state, one ICT read near 0 with the beam there
+    bring it back, add a beam jump to the next recorded state, one ICT read near 0 with the beam there.
+    Since 2026-12-10 evening the window has no jump / no-beam checks (only the 12/11 method): these events go into
+    the data as they are, to see what the readings and the monitor show
 
 Nothing here talks to the machine: the interface is the RF-Track model.
 How to use it: corrector-mover-bba-notes/sysid-bounds-sim-howto.md
@@ -17,13 +19,13 @@ How to use it: corrector-mover-bba-notes/sysid-bounds-sim-howto.md
 Run from system-identification/:
     ../venv/bin/python tests/sim_gui_launcher.py                       # window + injector panel
     ../venv/bin/python tests/sim_gui_launcher.py --auto-events         # + the jump at ZH7X '+' and beam stop at ZV10X '-'
-    ../venv/bin/python tests/sim_gui_launcher.py --reference DIR       # first amplitudes from an earlier SysID folder
+                                                                       # (press 'Beam back' by hand)
     ../venv/bin/python tests/sim_gui_launcher.py --actuators FILE      # only the actuators of a selection file
                                                                        # (e.g. low_snr_actuators.txt), or 'all'
-    ../venv/bin/python tests/sim_gui_launcher.py --ict                 # 'No beam: ICT' ticked (simulated DR ICT)
-    ../venv/bin/python tests/sim_gui_launcher.py --criterion snr       # the S/N share of 12/9 instead of |dO| >= 1 mm
     ../venv/bin/python tests/sim_gui_launcher.py --model-noise         # 10 um at every BPM instead of the table
-    ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START / beam back / RESUME itself
+    ../venv/bin/python tests/sim_gui_launcher.py --selftest            # offscreen: presses START itself, prints a summary
+The S/N share of 12/9, the jump / no-beam checks and the first amplitudes from an earlier folder are no longer in the
+window (2026-12-10 evening); tests/sim_bounded_sysid.py still runs them without the window.
 """
 import argparse
 import glob
@@ -56,16 +58,7 @@ def parse():
     parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
     parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
     parser.add_argument("--noise-shots", type=int, default=300)
-    parser.add_argument("--criterion", choices=("change", "snr"), default="change",
-                        help="accept when the largest downstream |dO| reaches --change-min (from 12/11), or the S/N "
-                             "share of 12/9")
     parser.add_argument("--change-min", type=float, default=1.0, help="target of the largest downstream |dO| [mm]")
-    parser.add_argument("--keep-at-limit", action=argparse.BooleanOptionalAction, default=True,
-                        help="keep the pair below the target at the reading / hardware limit or the last attempt "
-                             "(on by default, as the window; --no-keep-at-limit skips such an actuator)")
-    parser.add_argument("--snr-min", type=float, default=None,
-                        help="S/N lower bound (criterion snr, default 1) or S/N line (change, default 3)")
-    parser.add_argument("--reference", default="", help="earlier SysID folder: first amplitudes from its response")
     parser.add_argument("--actuators", default="",
                         help="selection file as for 'Load actuators' (e.g. low_snr_actuators.txt of "
                              "pick_low_snr_actuators.py), or 'all'; default: 6 correctors and 2 movers")
@@ -75,11 +68,11 @@ def parse():
                              "ZH8X '+', a beam stop at ZV10X '-'")
     parser.add_argument("--beam-off", choices=("scatter", "zeros"), default="scatter",
                         help="what the BPMs read during the automatic beam stop")
-    parser.add_argument("--ict", action="store_true", help="tick 'No beam: ICT' (the simulated DR ICT)")
     parser.add_argument("--plot-window", action="store_true",
                         help="open the monitor plot in its own window at the start (for a small screen)")
     parser.add_argument("--selftest", action="store_true",
-                        help="offscreen, with --auto-events: START, beam back and RESUME pressed by the script; prints a summary")
+                        help="offscreen: START pressed by the script; prints a summary (no automatic events unless "
+                             "--auto-events is given)")
     parser.add_argument("--timeout", type=float, default=1200.0, help="selftest: give up after this many seconds")
     return parser.parse_args()
 
@@ -88,7 +81,6 @@ def main():
     args = parse()
     if args.selftest:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        args.auto_events = True
     try:
         from PyQt6.QtCore import Qt, QTimer
         exact = Qt.MatchFlag.MatchExactly
@@ -160,17 +152,9 @@ def main():
     window.initial_vkick_settings.setText(f"{args.initial:g}")
     window.mover_initial_x_input.setText(f"{args.mover_initial:g}")
     window.mover_initial_y_input.setText(f"{args.mover_initial:g}")
-    window.bounds_checkbox.setChecked(True)
     window.corrector_limit_spinbox.setValue(5.0 * simlib.GM_PER_A)
     window.noise_shots_spinbox.setValue(args.noise_shots)
-    window.criterion_combo.setCurrentIndex(window.criterion_combo.findData(args.criterion))
     window.change_min_spinbox.setValue(args.change_min)
-    window.keep_at_limit_checkbox.setChecked(args.keep_at_limit)
-    if args.snr_min is not None:
-        window.snr_min_spinbox.setValue(args.snr_min)
-    window.reference_folder_input.setText(args.reference)
-    window.ict_checkbox.setChecked(args.ict)
-    window.ict_name_combo.setCurrentText(simlib.SIM_ICT)
     wanted = simlib.CORRECTORS + simlib.MOVERS
     if args.actuators == "all":
         wanted = [window.correctors_list.item(i).text() for i in range(window.correctors_list.count())]
@@ -299,8 +283,7 @@ def main():
 
 
 def summary(folder, events, seconds, chosen=(), movers=()):
-    """Print what the run left in the folder; 0 when every actuator was judged, only accepted pairs are left and the
-    events were handled (the jump at ZH7X '+' and the beam stop at ZV10X '-', when those are selected)."""
+    """Print what the run left in the folder; 0 when every actuator was judged and only accepted pairs are left."""
     record_file = os.path.join(folder, "sysid_settings.json")
     if not os.path.isfile(record_file):
         print(f"[selftest] no {record_file}")
@@ -322,12 +305,12 @@ def summary(folder, events, seconds, chosen=(), movers=()):
     skipped = [label for label in final if label not in accepted]
     # the window measures the movers in x and y and the H/V correctors (Z...); it leaves out IPKICK and the like
     planes = sum(2 if name in movers else 1 for name in chosen if name in movers or name.upper().startswith("Z")) or 10
-    ok = (len(decisions) == planes and len(final) == planes and len(data) == 2 * len(accepted)
-          and ("ZH7X" not in chosen or any("jump" in name for name in rejected))
-          and ("ZV10X" not in chosen or any("no_beam" in name for name in rejected)))
+    ok = len(decisions) == planes and len(final) == planes and len(data) == 2 * len(accepted)
+    kept = [label for label, info in decisions.items() if info.get("decision") == "accepted: below the target, kept"]
     print(f"[selftest] {'OK' if ok else 'NOT OK'}: all {planes} judged ({len(accepted)} accepted"
-          + (f"; skipped {', '.join(skipped)}: tick 'Retry actuators skipped earlier' and START again" if skipped else "")
-          + "), only accepted pairs left in the folder, the jump and the beam stop taken again through the window")
+          + (f", {len(kept)} of them kept below the target" if kept else "")
+          + (f"; skipped {', '.join(skipped)}" if skipped else "")
+          + "), only accepted pairs left in the folder")
     return 0 if ok else 1
 
 

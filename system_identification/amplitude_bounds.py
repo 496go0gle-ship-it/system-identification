@@ -119,6 +119,9 @@ class BoundsSettings:
     ict_check: bool = False           # also judge the beam from one charge monitor (ICT) of the state (2026-12-09)
     ict_name: str = "BIM:DR:nparticles"  # the DR ICT on ATF2 (11/19-20: median 0.29, lowest with beam 0.115)
     ict_min: float = 0.05             # no beam when the ICT reads below this (in the unit of the PV)
+    jump_and_beam_checks: bool = True # the jump checks, the no-beam checks (shots, probe, ICT) and the noise check at
+                                      # START; the window of 12/11 turns them off (only the 1 mm acceptance and the
+                                      # limits are used, decision of 2026-12-10 evening)
 
     def as_record(self):
         return asdict(self)
@@ -441,6 +444,8 @@ def probe_beam_check(x, y, sigma_x, sigma_y, base_x, base_y, upstream, settings)
     3. with a baseline and enough upstream BPMs, the upstream BPMs of the last shot (they do not move with the
        actuator) are not far from the baseline: median |reading - baseline| / sigma <= beam_scatter_max.
     """
+    if not settings.jump_and_beam_checks:
+        return True, ""
     s = settings
     x, y = np.atleast_2d(np.asarray(x, float)), np.atleast_2d(np.asarray(y, float))
     if not beam_per_shot(x[-1:], y[-1:], s.beam_min_fraction)[0]:
@@ -465,6 +470,8 @@ def probe_beam_check(x, y, sigma_x, sigma_y, base_x, base_y, upstream, settings)
 
 def noise_check(table, names, settings):
     """(ok, reason) for a noise table measured at START: the median sigma must be below noise_max."""
+    if not settings.jump_and_beam_checks:
+        return True, ""
     for plane in "xy":
         values = table.sigma(names, plane)
         values = values[np.isfinite(values)]
@@ -584,7 +591,7 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
            "own": np.asarray(own, bool), "reading_limit": float(s.reading_limit)}
 
     # beam: checked by the caller before saving; repeated here for pairs read back from files
-    if shots is not None:
+    if shots is not None and s.jump_and_beam_checks:
         for sign in "+-":
             ok, reason = beam_check(*shots[sign], s, sigma["x"], sigma["y"])
             if not ok:
@@ -630,9 +637,10 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
     out["upstream_median_snr"] = float(np.median(up_values)) if up_values.size else None
     out["upstream_bpms"] = int(up_values.size)
     jump_reason = ""
-    if up_values.size >= s.min_upstream_bpms and np.median(up_values) > s.jump_upstream_median:
+    if (s.jump_and_beam_checks and up_values.size >= s.min_upstream_bpms
+            and np.median(up_values) > s.jump_upstream_median):
         jump_reason = f"upstream median S/N {np.median(up_values):.2f} > {s.jump_upstream_median:g}"
-    if shots is not None:
+    if shots is not None and s.jump_and_beam_checks:
         jumped = {sign: jump_shots(*shots[sign], sigma["x"], sigma["y"], s) for sign in "+-"}
         out["jump_shots"] = jumped
         if jumped["+"] or jumped["-"]:

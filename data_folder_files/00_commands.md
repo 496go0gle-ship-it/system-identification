@@ -77,7 +77,7 @@ cd $REPOS/system-identification && $PY bpm_readings_summary.py $F
 cd $REPOS/system-identification && $PY bpm_readings_summary.py $F --all
 ```
 
-## 5. 応答が雑音に埋もれた台だけを選ぶ（一部の台だけ測り直すとき。12/11 は使わない【決】）
+## 5. 応答が雑音に埋もれた台だけを選ぶ（12/11 は使わない【決】。図を見るためだけに使える。2026-12-10 夜から窓に First amplitudes from が無いので、振り直しは窓ではできない）
 
 振った面の下流の BPM のうち、S/N 1 以上が半分に届かない台を選び、`$F/response_plots/low_snr_actuators.txt` に書く。画面に、台ごとの数と、振幅が何倍要るかが出る。
 
@@ -97,7 +97,7 @@ cd $REPOS/system-identification && $PY pick_low_snr_actuators.py $F --snr 1 --no
 - 「First amplitudes from」に `$F` を入れる。
 - 新しいデータのフォルダを選ぶ。
 
-## 6. 初めの振幅の表を、前の日に見る（First amplitudes from 用。12/11 は使わない【決】）
+## 6. 初めの振幅の表を、前の日に見る（12/11 は使わない【決】。窓に First amplitudes from が無い）
 
 ```bash
 cd $REPOS/system-identification && $PY -m system_identification.start_amplitudes $F --noise <雑音の表.csv> --snr-min 1
@@ -115,20 +115,6 @@ SysID の窓をシミュレーションで開く。
 
 ```bash
 cd ~/flight-simulator-framework/system-identification && ../venv/bin/python tests/sim_gui_launcher.py --actuators all
-```
-
-埋もれた台だけを振り直す。元にするのは、シミュレーションの 1 回目のフォルダにする。実機のフォルダは補正電磁石の単位が A で、シミュレーションの G·m と合わない。
-
-```bash
-F=$(ls -dt ~/CERN-Flight_Simulator-Data/SIM_*/ | head -1); echo $F
-```
-
-```bash
-cd ~/flight-simulator-framework/system-identification && ../venv/bin/python pick_low_snr_actuators.py $F --snr 1
-```
-
-```bash
-cd ~/flight-simulator-framework/system-identification && ../venv/bin/python tests/sim_gui_launcher.py --actuators $F/response_plots/low_snr_actuators.txt --reference $F
 ```
 
 BBA の窓をシミュレーションで開く（模型の雑音の無い R）。
