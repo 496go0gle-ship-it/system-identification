@@ -71,6 +71,10 @@ SKIP_HARDWARE = "skipped: hardware limit"
 SKIP_ATTEMPTS = "skipped: attempts used up"
 SKIP_NO_DOWNSTREAM = "skipped: no downstream BPM with a noise value"
 
+# What the BPM limit is applied to (2026-12-10 evening, the user's request: a switch)
+LIMIT_READING = "reading"    # the reading itself, |O0 +/- dO| <= limit (a BPM already beyond it is left out)
+LIMIT_CHANGE = "change"      # the change from the orbit before the actuator is moved, |dO| <= limit (every BPM)
+
 CRITERION_SNR = "snr"        # share of the downstream BPMs at S/N >= snr_min (2026-12-09)
 CRITERION_CHANGE = "change"  # largest downstream |dO| >= change_min (2026-12-10, used from 12/11)
 BPM_TABLE = "bpm_readings.csv"  # one row per BPM and plane for every judged pair (append_bpm_table)
@@ -90,7 +94,8 @@ class BoundsSettings:
                                       # take the pair at the limit and keep it (ACCEPT_AT_LIMIT) instead of skipping;
                                       # a pair below the target at the last attempt is kept too. On by default
                                       # (decision of 2026-12-10 evening); off skips such an actuator (no column in R)
-    reading_limit: float = 2.0        # upper bound of |reading| while an actuator is moved [BPM unit]
+    reading_limit: float = 2.0        # upper bound while an actuator is moved [BPM unit]: of |reading| or of |change|
+    limit_on: str = LIMIT_READING     # LIMIT_READING: |reading| = |O0 +/- dO|; LIMIT_CHANGE: |dO| from the orbit before
     margin: float = 0.8               # A_up is computed with this share of the room to the limit
     corrector_limit: float = 5.0      # |corrector setting| limit [corrector unit]; 0 = none
     mover_limit_um: float = 1000.0    # |mover position| limit [um]; 0 = none
@@ -582,13 +587,16 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
     d_o = {p: (np.asarray(plus[p], float) - np.asarray(minus[p], float)) / 2.0 for p in "xy"}
     o0 = {p: (np.asarray(plus[p], float) + np.asarray(minus[p], float)) / 2.0 for p in "xy"}
     reading = {p: np.fmax(np.abs(np.asarray(plus[p], float)), np.abs(np.asarray(minus[p], float))) for p in "xy"}
+    on_change = s.limit_on == LIMIT_CHANGE
+    # what the limit is checked on: the reading itself, or the change |O+/- - O0| = |dO| (2026-12-10 evening)
+    limited = {p: np.abs(d_o[p]) for p in "xy"} if on_change else reading
     with np.errstate(divide="ignore", invalid="ignore"):
         snr = {p: np.abs(d_o[p]) / sigma[p] for p in "xy"}
     out = {"amplitude": float(amplitude), "snr_min": float(s.snr_min), "fraction_min": float(s.fraction_min),
            "planes": list(planes), "names": names,
            "snr": {p: snr[p] for p in "xy"}, "d_o": d_o, "reading": reading, "sigma": sigma,
            "upstream": np.asarray(upstream, bool), "downstream": np.asarray(downstream, bool),
-           "own": np.asarray(own, bool), "reading_limit": float(s.reading_limit)}
+           "own": np.asarray(own, bool), "reading_limit": float(s.reading_limit), "limit_on": s.limit_on}
 
     # beam: checked by the caller before saving; repeated here for pairs read back from files
     if shots is not None and s.jump_and_beam_checks:
@@ -599,10 +607,10 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
                 return _finish(out)
 
     # upper bound: readings while moved, and the largest amplitude that keeps them inside
-    outside = set(outside_before or ())
+    outside = set() if on_change else set(outside_before or ())
     for p in "xy":
         for i, name in enumerate(names):
-            if np.isfinite(o0[p][i]) and abs(o0[p][i]) >= s.reading_limit:
+            if not on_change and np.isfinite(o0[p][i]) and abs(o0[p][i]) >= s.reading_limit:
                 outside.add(f"{name}:{p}")
     # g_i: change per unit amplitude. Where the change is not above its own noise (2 x the noise of dO from
     # sigma and the shots), the noise would make g look large and stop the raise for nothing; there the
@@ -613,15 +621,15 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
     for p in "xy":
         for i, name in enumerate(names):
             label = f"{name}:{p}"
-            if label in outside or not np.isfinite(reading[p][i]):
+            if label in outside or not np.isfinite(limited[p][i]):
                 continue
-            if reading[p][i] > s.reading_limit:
-                over.append((label, float(reading[p][i])))
+            if limited[p][i] > s.reading_limit:
+                over.append((label, float(limited[p][i])))
             change = abs(d_o[p][i])
             if np.isfinite(d_noise[p][i]):
                 change = max(change - 2.0 * d_noise[p][i], 0.0)
             gain = change / amplitude if amplitude > 0 else np.nan
-            room = s.reading_limit - abs(o0[p][i])
+            room = s.reading_limit if on_change else s.reading_limit - abs(o0[p][i])
             if np.isfinite(gain) and gain > 0 and room > 0 and room / gain < a_up:
                 a_up, limiting = room / gain, label
     a_up *= s.margin
@@ -669,7 +677,8 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
 
     if over:
         worst = max(over, key=lambda item: item[1])
-        out.update(decision=RETRY_LIMIT, reason=f"{worst[0]} read {worst[1]:.3g} > {s.reading_limit:g}",
+        verb = "changed" if on_change else "read"
+        out.update(decision=RETRY_LIMIT, reason=f"{worst[0]} {verb} {worst[1]:.3g} > {s.reading_limit:g}",
                    next_amplitude=float(min(a_cap, amplitude * s.margin)))
         return _finish(out)
     if jump_reason:
@@ -700,7 +709,8 @@ def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream,
         a_need = amplitude * s.snr_min / s_k if s_k > 0 else math.inf
         safety, max_raise = s.raise_safety, s.max_raise
     out["a_need"] = a_need
-    bound = "reading limit" + (f" at {limiting}" if limiting else "") if cap_by == "reading" else "hardware limit"
+    bound = (("change limit" if on_change else "reading limit") + (f" at {limiting}" if limiting else "")
+             if cap_by == "reading" else "hardware limit")
     keep = change_mode and s.keep_at_limit
     if a_need > a_cap:
         if keep and amplitude < 0.9 * a_cap and not last_attempt:
@@ -759,26 +769,32 @@ def _finish(out):
 def probe_check(names, reading_x, reading_y, o0_x, o0_y, amplitude, settings):
     """Check one fresh shot right after setting the actuator, before recording.
 
-    Returns (ok, reason, safe_amplitude). A BPM counts only if it was inside the limit before (|O0| < limit).
-    safe_amplitude is the amplitude that would keep the worst BPM at margin x its room.
+    Returns (ok, reason, safe_amplitude). safe_amplitude is the amplitude that would keep the worst BPM at margin x
+    its room. limit_on LIMIT_READING: |reading| <= limit, and a BPM counts only if it was inside the limit before
+    (|O0| < limit). LIMIT_CHANGE: |reading - O0| <= limit at every BPM (2026-12-10 evening).
     """
     s = settings
+    on_change = s.limit_on == LIMIT_CHANGE
     worst, safe = None, math.inf
     for plane, values, base in (("x", reading_x, o0_x), ("y", reading_y, o0_y)):
         values, base = np.asarray(values, float), np.asarray(base, float)
         for i, name in enumerate(names):
-            if not (np.isfinite(values[i]) and np.isfinite(base[i])) or abs(base[i]) >= s.reading_limit:
+            if not (np.isfinite(values[i]) and np.isfinite(base[i])):
                 continue
-            if abs(values[i]) > s.reading_limit:
-                change = abs(values[i] - base[i])
-                room = s.reading_limit - abs(base[i])
+            if not on_change and abs(base[i]) >= s.reading_limit:
+                continue
+            change = abs(values[i] - base[i])
+            checked = change if on_change else abs(values[i])
+            if checked > s.reading_limit:
+                room = s.reading_limit if on_change else s.reading_limit - abs(base[i])
                 if change > 0:
                     safe = min(safe, s.margin * amplitude * room / change)
-                if worst is None or abs(values[i]) > worst[1]:
-                    worst = (f"{name}:{plane}", abs(values[i]))
+                if worst is None or checked > worst[1]:
+                    worst = (f"{name}:{plane}", checked)
     if worst is None:
         return True, "", amplitude
-    return False, f"{worst[0]} read {worst[1]:.3g} > {s.reading_limit:g} on the probe", safe
+    verb = "changed" if on_change else "read"
+    return False, f"{worst[0]} {verb} {worst[1]:.3g} > {s.reading_limit:g} on the probe", safe
 
 
 # --- first amplitude from a reference SysID ----------------------------------------------------------
@@ -915,9 +931,12 @@ def start_amplitude(gain, *, sigma_x, sigma_y, base_x, base_y, downstream, plane
     a_up, limiting = math.inf, None
     for p in "xy":
         for i in range(len(base[p])):
-            if not np.isfinite(base[p][i]) or abs(base[p][i]) >= s.reading_limit or not np.isfinite(g[p][i]) or g[p][i] <= 0:
+            on_change = s.limit_on == LIMIT_CHANGE
+            if not np.isfinite(g[p][i]) or g[p][i] <= 0:
                 continue
-            room = (s.reading_limit - abs(base[p][i])) / g[p][i]
+            if not on_change and (not np.isfinite(base[p][i]) or abs(base[p][i]) >= s.reading_limit):
+                continue
+            room = (s.reading_limit if on_change else s.reading_limit - abs(base[p][i])) / g[p][i]
             if room < a_up:
                 a_up, limiting = room, (i, p)
     a_up *= s.margin
@@ -996,7 +1015,7 @@ def record_view(result):
     keys = ("decision", "reason", "amplitude", "next_amplitude", "snr_min", "fraction_min", "planes", "n_ok",
             "n_downstream", "fraction", "median_snr", "upstream_median_snr", "upstream_bpms", "a_up", "a_hw",
             "a_cap", "cap_by", "limiting_bpm", "a_need", "max_reading", "over_limit", "outside_before",
-            "jump_shots", "first_shot_lag", "reading_limit", "criterion", "change_min", "max_change", "max_change_at")
+            "jump_shots", "first_shot_lag", "reading_limit", "limit_on", "criterion", "change_min", "max_change", "max_change_at")
     view = {key: result.get(key) for key in keys if key in result}
     for key in ("a_up", "a_hw", "a_cap", "a_need"):
         if key in view and view[key] is not None and not np.isfinite(view[key]):

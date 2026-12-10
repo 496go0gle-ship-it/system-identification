@@ -450,3 +450,50 @@ def test_change_keeps_the_last_attempt_below_the_target():
     assert r["decision"] == ab.RETRY_LOW
     r = ab.evaluate_pair(**common, settings=CHANGE_SKIP, last_attempt=True)
     assert r["decision"] == ab.RETRY_LOW
+
+
+# --- the BPM limit on the change from the orbit before (2026-12-10 evening) ------------------------------
+CHANGE_ON_CHANGE = dataclasses_replace(CHANGE, limit_on=ab.LIMIT_CHANGE)
+
+
+def test_limit_on_the_reading_by_default():
+    assert ab.BoundsSettings().limit_on == ab.LIMIT_READING
+
+
+def test_limit_on_change_lets_an_offset_bpm_move():
+    # B4 already at 1.5 mm moves 0.8 mm: the reading 2.3 mm is over 2 mm, the change 0.8 mm is not
+    d_o = [0, 0, 0, 0.8, 0.01, 0.001, 0, 0]
+    offset = [0, 0, 0, 1.5, 0, 0, 0, 0]
+    on_reading = judge(d_o, o0_y=offset, settings=CHANGE)
+    assert on_reading["decision"] == ab.RETRY_LIMIT and "read 2.3" in on_reading["reason"]
+    on_change = judge(d_o, o0_y=offset, settings=CHANGE_ON_CHANGE)
+    assert on_change["decision"] == ab.RETRY_LOW and on_change["limit_on"] == ab.LIMIT_CHANGE
+    # room is the whole limit: A_up = 0.8 * 2 / g, g = (0.8 - 2 x the noise of dO) / 0.01; next 0.01 * 1.1 / 0.8
+    gain = (0.8 - 2.0 * 0.01 * np.sqrt(2.0 / 10) / 2.0) / 0.01
+    assert on_change["a_up"] == pytest.approx(0.8 * 2.0 / gain)
+    assert on_change["next_amplitude"] == pytest.approx(0.01 * 1.1 / 0.8)
+
+
+def test_limit_on_change_still_limits():
+    # a change of 2.5 mm is over a 2 mm change limit, whatever the orbit before
+    r = judge([0, 0, 0, 2.5, 0.01, 0.001, 0, 0], settings=CHANGE_ON_CHANGE)
+    assert r["decision"] == ab.RETRY_LIMIT and "changed 2.5" in r["reason"]
+    # a BPM beyond the limit before is left out with the reading itself, and limited with the change
+    r = judge([0, 0, 0, 0.5, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 2.5, 0, 0, 0, 0], settings=CHANGE)
+    assert "B4:y" in r["outside_before"]
+    r = judge([0, 0, 0, 0.5, 0.01, 0.001, 0, 0], o0_y=[0, 0, 0, 2.5, 0, 0, 0, 0], settings=CHANGE_ON_CHANGE)
+    assert not r["outside_before"] and r["limiting_bpm"] == "B4:y"
+
+
+def test_probe_with_the_limit_on_change():
+    s = dataclasses_replace(ab.BoundsSettings(), limit_on=ab.LIMIT_CHANGE)
+    # B was at 2.5 mm before (left out with the reading itself): 2.6 mm is a change of 0.1 mm -> fine
+    ok, reason, safe = ab.probe_check(["A", "B"], [0.1, 2.6], [0, 0], [0.1, 2.5], [0, 0], 0.01, s)
+    assert ok
+    # a change of 2.5 mm is over: safe amplitude 0.8 * 0.01 * 2 / 2.5
+    ok, reason, safe = ab.probe_check(["A", "B"], [0.1, 5.0], [0, 0], [0.1, 2.5], [0, 0], 0.01, s)
+    assert not ok and "B:x changed 2.5" in reason and safe == pytest.approx(0.8 * 0.01 * 2.0 / 2.5)
+    # the same probe with the reading itself: B is left out (it was beyond the limit before)
+    ok, _, _ = ab.probe_check(["A", "B"], [0.1, 5.0], [0, 0], [0.1, 2.5], [0, 0], 0.01, ab.BoundsSettings())
+    assert ok
+

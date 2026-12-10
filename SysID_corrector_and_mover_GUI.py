@@ -354,7 +354,8 @@ class CombinedWorker(QMWorker):
                     if s.criterion == ab.CRITERION_CHANGE
                     else f"S/N >= {s.snr_min:g} at {s.fraction_min:.0%} of the downstream BPMs")
             print(f"Response bounds: {rule}; "
-                  f"|reading| <= {s.reading_limit:g} {self.bpm_unit} (margin {s.margin:g}); "
+                  + (f"|change from the orbit before| <= {s.reading_limit:g} {self.bpm_unit}" if s.limit_on == ab.LIMIT_CHANGE
+                     else f"|reading| <= {s.reading_limit:g} {self.bpm_unit}") + f" (margin {s.margin:g}); "
                   f"|corrector| <= {s.corrector_limit:g} {self.corrector_unit}, |mover| <= {s.mover_limit_um:g} um; "
                   f"{s.max_attempts} attempt(s)" + ("" if s.criterion == ab.CRITERION_CHANGE else f", raise <= x{s.max_raise:g}")
                   + ("" if s.jump_and_beam_checks else "; no jump / no-beam checks"))
@@ -732,6 +733,9 @@ class CombinedWorker(QMWorker):
         result = None
         best_below = None  # the complete pair below the target that moved the most (kept if the tries run out)
 
+        if self.bounds.limit_on == ab.LIMIT_CHANGE and self.bounds.probe_shots > 0:
+            # the change is counted from the orbit right before this actuator is moved (2026-12-10 evening)
+            self._read_baseline()
         beam_retakes = 0   # no-beam retakes in a row for this pair (a dip of the beam passes without a pause)
         while self.running:
             settings = self._settings_now()
@@ -1003,7 +1007,8 @@ class CombinedWorker(QMWorker):
                                                   "upstream_median_snr", "max_reading", "limiting_bpm", "a_cap")}
         info.update(label=label, attempt=attempt, max_attempts=settings.max_attempts, amplitude=result["amplitude"],
                     unit=unit, snr_min=settings.snr_min, fraction_min=settings.fraction_min,
-                    reading_limit=settings.reading_limit, sigma_x=self.noise.sigma(self.bpms, "x"),
+                    reading_limit=settings.reading_limit, limit_on=settings.limit_on,
+                    sigma_x=self.noise.sigma(self.bpms, "x"),
                     sigma_y=self.noise.sigma(self.bpms, "y"), bpm_unit=self.bpm_unit, criterion=settings.criterion,
                     change_min=settings.change_min, max_change=result.get("max_change"),
                     max_change_at=result.get("max_change_at"), plus=plus, minus=minus, before=before)
@@ -1019,8 +1024,8 @@ class CombinedWorker(QMWorker):
             "label": label, "sign": sign, "attempt": attempt, "max_attempts": settings.max_attempts,
             "amplitude": amplitude, "unit": unit, "planes": list(planes), "names": [str(n) for n in self.bpms],
             "upstream": np.asarray(upstream, bool), "own": np.asarray(own, bool), "bpm_unit": self.bpm_unit,
-            "reading_limit": settings.reading_limit, "criterion": settings.criterion, "change_min": settings.change_min,
-            "snr_min": settings.snr_min, "plus": orbits.get("+"), "minus": orbits.get("-"),
+            "reading_limit": settings.reading_limit, "limit_on": settings.limit_on, "criterion": settings.criterion,
+            "change_min": settings.change_min, "snr_min": settings.snr_min, "plus": orbits.get("+"), "minus": orbits.get("-"),
             "before": dict(self._baseline) if self._baseline is not None else None, "partial": True})
 
     def _finish_actuator(self, label, iteration, info, measured_now):
@@ -1482,8 +1487,16 @@ class MainWindow(CorrectorSysIDWindow):
         self.max_attempts_spinbox = ispin(d.max_attempts, 1, 20,
                                           "Pairs (+/-) per actuator. A pair still below the target at the last try is kept.")
         self.reading_limit_spinbox = spin(d.reading_limit, 0.01, 1000.0, 0.1, 3,
-                                          f"Upper bound of |reading| at any selected BPM while an actuator is moved "
-                                          f"[{self.bpm_unit}].")
+                                          f"Upper bound at any selected BPM while an actuator is moved [{self.bpm_unit}]: "
+                                          "of the reading itself or of its change, as 'BPM limit on' says.")
+        self.limit_on_combo = QComboBox()
+        self.limit_on_combo.addItem("reading itself |O0 +/- dO|", ab.LIMIT_READING)
+        self.limit_on_combo.addItem("change |dO| from before", ab.LIMIT_CHANGE)
+        self.limit_on_combo.setCurrentIndex(max(0, self.limit_on_combo.findData(d.limit_on)))
+        self.limit_on_combo.setToolTip(
+            "reading itself: |reading| <= limit while moved; a BPM already beyond the limit before is left out. "
+            "change: |reading - orbit before| <= limit at every BPM (the orbit before is read again before each "
+            "actuator).")
         self.margin_spinbox = spin(d.margin, 0.1, 1.0, 0.05, 2,
                                    "The amplitude may use this share of the room between a reading and the reading limit "
                                    "(0.8 = 80%).")
@@ -1506,10 +1519,11 @@ class MainWindow(CorrectorSysIDWindow):
         rows = (
             (f"Accept at max downstream |dO| [{self.bpm_unit}] (live)", self.change_min_spinbox,
              "Raise per try at most (x)", self.change_max_raise_spinbox, "Tries per actuator", self.max_attempts_spinbox),
-            (f"BPM reading limit [{self.bpm_unit}]", self.reading_limit_spinbox, "Margin to the limit", self.margin_spinbox,
-             "Probe shots", self.probe_shots_spinbox),
-            (f"Corrector |setting| limit [{self.corrs_unit}]", self.corrector_limit_spinbox,
-             "Mover |position| limit [um]", self.mover_limit_spinbox, "Noise at START: shots", self.noise_shots_spinbox),
+            (f"BPM limit [{self.bpm_unit}]", self.reading_limit_spinbox, "BPM limit on", self.limit_on_combo,
+             "Margin to the limit", self.margin_spinbox),
+            ("Probe shots", self.probe_shots_spinbox, f"Corrector |setting| limit [{self.corrs_unit}]",
+             self.corrector_limit_spinbox, "Mover |position| limit [um]", self.mover_limit_spinbox),
+            ("Noise at START: shots", self.noise_shots_spinbox),
         )
         for r, row in enumerate(rows):
             for col, item in enumerate(row):
@@ -1595,7 +1609,8 @@ class MainWindow(CorrectorSysIDWindow):
         self._bounds_settings = ab.BoundsSettings(
             criterion=ab.CRITERION_CHANGE, change_min=self.change_min_spinbox.value(),
             change_max_raise=self.change_max_raise_spinbox.value(), keep_at_limit=True, snr_min=self.SNR_LINE_CHANGE,
-            reading_limit=self.reading_limit_spinbox.value(), margin=self.margin_spinbox.value(),
+            reading_limit=self.reading_limit_spinbox.value(), limit_on=self.limit_on_combo.currentData(),
+            margin=self.margin_spinbox.value(),
             corrector_limit=self.corrector_limit_spinbox.value(), mover_limit_um=self.mover_limit_spinbox.value(),
             max_attempts=self.max_attempts_spinbox.value(), probe_shots=self.probe_shots_spinbox.value(),
             noise_shots=self.noise_shots_spinbox.value(), jump_and_beam_checks=False, ict_check=False,
@@ -1691,6 +1706,10 @@ class MainWindow(CorrectorSysIDWindow):
             if settings.get(key) is not None:
                 value = settings[key]
                 widget.setValue(int(round(value)) if isinstance(widget, QSpinBox) else float(value))
+        # a record from before the switch (2026-12-10 evening) was taken with the limit on the reading itself
+        index = self.limit_on_combo.findData(settings.get("limit_on") or ab.LIMIT_READING)
+        if index >= 0:
+            self.limit_on_combo.setCurrentIndex(index)
 
     # --- response bounds: monitor ---------------------------------------------------------
     def _on_beam_lost(self, reason):
@@ -1850,9 +1869,19 @@ class MainWindow(CorrectorSysIDWindow):
                 if orbit is not None:
                     ax_read.plot(idx, np.asarray(orbit[plane], float), marker, color=color, ms=5, ls="none",
                                  label=f"{plane} {'+' if key == 'plus' else '-'}")
-        for sign in (1, -1):
-            ax_read.axhline(sign * limit, color="C3", lw=1.0)
-        ax_read.text(n - 0.5, limit, f" limit {limit:g} {unit}", color="C3", va="top", ha="right", fontsize=7)
+        before = info.get("before")
+        if info.get("limit_on") == ab.LIMIT_CHANGE and before is not None:
+            # the limit is on the change: +/- limit around the orbit before, BPM by BPM (2026-12-10 evening)
+            for plane in planes:
+                base = np.asarray(before[plane], float)
+                for sign in (1, -1):
+                    ax_read.plot(idx, base + sign * limit, "--", color="C3", lw=0.9, drawstyle="steps-mid")
+            ax_read.text(n - 0.5, float(np.nanmax(np.asarray(before[planes[0]], float))) + limit,
+                         f" change limit +/-{limit:g} {unit} from before", color="C3", va="top", ha="right", fontsize=7)
+        else:
+            for sign in (1, -1):
+                ax_read.axhline(sign * limit, color="C3", lw=1.0)
+            ax_read.text(n - 0.5, limit, f" limit {limit:g} {unit}", color="C3", va="top", ha="right", fontsize=7)
         ax_read.legend(loc="lower left", fontsize=7, ncol=3, framealpha=0.6)
         ax_read.set_xticks(idx)
         ax_read.set_xticklabels(names, rotation=90, fontsize=7)

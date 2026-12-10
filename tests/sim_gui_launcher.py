@@ -63,6 +63,10 @@ def parse():
                         help="selection file as for 'Load actuators' (e.g. low_snr_actuators.txt of "
                              "pick_low_snr_actuators.py), or 'all'; default: 6 correctors and 2 movers")
     parser.add_argument("--no-orbit-offset", action="store_true", help="leave QF7FF at 0 (all readings near 0)")
+    parser.add_argument("--offset-mm", type=float, default=-1.3,
+                        help="QF7FF y is moved so that MQD4BFF reads this in y [mm] (the machine: -1.1 to -1.7)")
+    parser.add_argument("--limit-on", choices=("reading", "change"), default="reading",
+                        help="'BPM limit on' of the window: the reading itself or the change from the orbit before")
     parser.add_argument("--auto-events", action="store_true",
                         help="also add the events of the headless test: a jump at ZH7X '+', a one-read beam dip at "
                              "ZH8X '+', a beam stop at ZV10X '-'")
@@ -103,7 +107,7 @@ def main():
 
     # --- the model -------------------------------------------------------------------------------
     print("Building the RF-Track ATF2 Ext model (about 10 s)...")
-    knob = 0.0 if args.no_orbit_offset else simlib.calibrate_knob()
+    knob = 0.0 if args.no_orbit_offset else simlib.calibrate_knob(args.offset_mm)
     itf = simlib.make_interface(args.jitter, args.resolution, args.shots, knob)
     table = "" if args.model_noise else (args.noise_table or simlib.DEFAULT_NOISE_TABLE)
     real = None
@@ -158,6 +162,7 @@ def main():
     window.corrector_limit_spinbox.setValue(5.0 * simlib.GM_PER_A)
     window.noise_shots_spinbox.setValue(args.noise_shots)
     window.change_min_spinbox.setValue(args.change_min)
+    window.limit_on_combo.setCurrentIndex(window.limit_on_combo.findData(args.limit_on))
     wanted = simlib.CORRECTORS + simlib.MOVERS
     if args.actuators == "all":
         wanted = [window.correctors_list.item(i).text() for i in range(window.correctors_list.count())]

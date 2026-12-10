@@ -62,8 +62,8 @@ def main(sim_folder, out_dir):
     labels = [w.text() for w in window.bounds_group.findChildren(gui.QLabel)]
     check("fields left: target, raise, tries, reading limit, margin, probe, limits, noise shots",
           all(any(text in label for label in labels) for text in
-              ("Accept at max downstream |dO|", "Raise per try at most", "Tries per actuator", "BPM reading limit",
-               "Margin to the limit", "Probe shots", "Corrector |setting| limit", "Mover |position| limit",
+              ("Accept at max downstream |dO|", "Raise per try at most", "Tries per actuator", "BPM limit [",
+               "BPM limit on", "Margin to the limit", "Probe shots", "Corrector |setting| limit", "Mover |position| limit",
                "Noise at START: shots")), " | ".join(labels))
     check("corrector limit default (unit not A -> 0)", window.corrector_limit_spinbox.value() == 0.0,
           f"unit {window.corrs_unit!r}, limit {window.corrector_limit_spinbox.value()}")
@@ -91,6 +91,21 @@ def main(sim_folder, out_dir):
     window.working_directory_input.setText(sim_folder)
     window._read_bounds_settings()
     check("a folder with data keeps its name", window.working_directory_input.text() == sim_folder)
+    # 2026-12-10 evening: the BPM limit on the reading itself (default) or on the change from the orbit before
+    items = [window.limit_on_combo.itemData(i) for i in range(window.limit_on_combo.count())]
+    on_reading = window.limit_on_combo.currentData() == ab.LIMIT_READING and s.limit_on == ab.LIMIT_READING
+    window.limit_on_combo.setCurrentIndex(window.limit_on_combo.findData(ab.LIMIT_CHANGE))
+    window._read_bounds_settings()
+    on_change = window._bounds_settings.limit_on == ab.LIMIT_CHANGE
+    window._restore_bounds_controls({"reading_limit": 2.0})  # a record from before the switch
+    restored = window.limit_on_combo.currentData() == ab.LIMIT_READING
+    window._restore_bounds_controls({"limit_on": ab.LIMIT_CHANGE})
+    restored = restored and window.limit_on_combo.currentData() == ab.LIMIT_CHANGE
+    window.limit_on_combo.setCurrentIndex(window.limit_on_combo.findData(ab.LIMIT_READING))
+    window._read_bounds_settings()
+    check("BPM limit on: reading itself by default, change selectable, restored from a record",
+          items == [ab.LIMIT_READING, ab.LIMIT_CHANGE] and on_reading and on_change and restored
+          and window._bounds_settings.limit_on == ab.LIMIT_READING, str(items))
     check("noise at START: 100 shots by default (2026-12-10 evening)", ab.BoundsSettings().noise_shots == 100
           and window.noise_shots_spinbox.value() == 100, str(window.noise_shots_spinbox.value()))
 
