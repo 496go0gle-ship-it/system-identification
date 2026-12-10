@@ -15,7 +15,7 @@ Nothing here talks to the machine: the interface is the RF-Track model.
   start      the orbit as built (QF7FF offset); with --misalign every mover in R is also offset by a random
              100 um rms in x and y (fixed seed), to start from another orbit than the one R was taken on
   window     the 11/20 BBA settings (as tests/sim_bba_from_sysid.py): BPMs to zero 1, gain 0.4, rcond 0.001,
-             10 iterations, Triangular off, corrector limits 0.46 / 0.74 A (x 13.6 gauss*m per A),
+             10 iterations, Triangular off (--triangular: on), corrector limits 0.46 / 0.74 A (x 13.6 gauss*m per A),
              movers 1000 um, jitter subtraction off; the actuators of the folder selected, its BPMs selected
   panel      a second small window "Simulated machine": the true orbit (noise-free reading of the model) at the
              selected BPMs, and a button that puts the model back to the start orbit
@@ -28,6 +28,8 @@ Run from system-identification/:
     ../venv/bin/python tests/sim_bba_gui_launcher.py --trajectory DIR   # R from a SysID folder of the model
                                                                         # (only S/N >= 3; --snr-cut 0 = all)
     ../venv/bin/python tests/sim_bba_gui_launcher.py --model-noise      # jitter 0.1 and 10 um instead of the table
+    ../venv/bin/python tests/sim_bba_gui_launcher.py --triangular       # "Force triangular matrix" on: the corrector
+                                                                        # columns are 0 at the BPMs upstream
     ../venv/bin/python tests/sim_bba_gui_launcher.py --selftest         # offscreen: one correction, then quit
 """
 import argparse
@@ -61,6 +63,9 @@ def parse():
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--model-noise", action="store_true", help="jitter 0.1 and 10 um at every BPM, no table")
     parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--triangular", action="store_true",
+                        help="tick 'Force triangular matrix' (corrector columns 0 upstream of the corrector; the mover "
+                             "columns are cut that way in any case, keeping the mover's own BPM)")
     parser.add_argument("--snr-cut", type=float, default=None,
                         help="keep only the responses with S/N >= this (default 3 with --trajectory; 0 = all; the "
                              "model R is noise-free, so off there)")
@@ -240,7 +245,7 @@ def main():
     w.lineEdit_5.setText(str(args.iterations))
     w.lineEdit_6.setText("0.4")      # gain
     w.lineEdit_beta.setText("0")
-    w.triangular_checkbox.setChecked(False)
+    w.triangular_checkbox.setChecked(bool(args.triangular))
     w.subtract_jitter_checkbox.setChecked(False)
     w.max_horizontal_current_spinbox.setValue(0.46 * A_TO_GM)
     w.max_vertical_current_spinbox.setValue(0.74 * A_TO_GM)
@@ -251,7 +256,8 @@ def main():
     if snr_cut > 0:
         w.snr_cut_spinbox.setValue(snr_cut)
     w.snr_noise_input.setText(args.snr_noise)
-    print("R: " + (f"only responses with S/N >= {snr_cut:g}" if snr_cut > 0 else "all responses"))
+    print("R: " + (f"only responses with S/N >= {snr_cut:g}" if snr_cut > 0 else "all responses")
+          + f"; Triangular {'on' if args.triangular else 'off'}")
     w.setWindowTitle(w.windowTitle() + "  [SIMULATION: RF-Track model]")
     selected_bpms = [str(w.bpms_list.item(i).data(Qt.ItemDataRole.UserRole))
                      for i in range(w.bpms_list.count()) if w.bpms_list.item(i).isSelected()]
