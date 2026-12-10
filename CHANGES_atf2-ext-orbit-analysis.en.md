@@ -239,3 +239,8 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
 - **Panel:** "Skipped in this folder: ..." names at most 10 too.
 - **Other long boxes:** `show_message` puts the lines past 20 under "Show Details..."; used for the settings restored from a record and for Load actuators (loaded and not loaded names).
 - **Checked:** 25 window checks (new: the 63-actuator question is 8 lines and about 300 px high and Esc does not retake; the panel text) and 37 unit tests pass.
+
+## Readings in the monitor: a cross and a bar (2026-12-10 evening)
+- **Why:** the user could not tell whether the tip or the middle of a triangle was the reading (matplotlib puts it at the middle of the triangle's height).
+- The bottom panel (the readings themselves) draws the '+' state as a red cross (the crossing is the reading) and the '-' state as a green bar (its height is the reading). The grey line of the orbit before is unchanged.
+- **Checked:** 25 window checks pass; the window picture of the usual simulation (all 10 planes accepted) shows the crosses and bars around the line of the orbit before.

@@ -1917,10 +1917,12 @@ class MainWindow(CorrectorSysIDWindow):
             if before is not None:
                 ax_read.plot(idx, np.asarray(before[plane], float), "-", color="0.45", lw=1.2, marker=".", ms=4,
                              label=f"{plane} before")
-            for key, marker, color in (("plus", "^", "C3"), ("minus", "v", "C2")):
+            # '+' state: a cross, '-' state: a bar; the reading is at the crossing / at the height of the bar
+            # (2026-12-10 evening; triangles left the user unsure whether the tip or the middle was the reading)
+            for key, marker, color in (("plus", "+", "C3"), ("minus", "_", "C2")):
                 orbit = info.get(key)
                 if orbit is not None:
-                    ax_read.plot(idx, np.asarray(orbit[plane], float), marker, color=color, ms=5, ls="none",
+                    ax_read.plot(idx, np.asarray(orbit[plane], float), marker, color=color, ms=9, mew=1.8, ls="none",
                                  label=f"{plane} {'+' if key == 'plus' else '-'}")
         before = info.get("before")
         if info.get("limit_on") == ab.LIMIT_CHANGE and before is not None:
