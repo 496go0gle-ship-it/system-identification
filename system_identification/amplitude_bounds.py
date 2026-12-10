@@ -133,6 +133,32 @@ class BoundsSettings:
 
 
 # --- noise table -----------------------------------------------------------------------------------
+class NoNoiseError(RuntimeError):
+    """No selected BPM has a sigma in a plane: every actuator would be skipped (2026-12-10 evening)."""
+
+
+def require_sigma(table, names):
+    """Raise NoNoiseError when, in x or in y, none of the selected BPMs has a sigma (finite and > 0) in the table.
+
+    Then every pair would be skipped as "no downstream BPM with a noise value". This happens when the BPMs read the
+    same value at every shot (frozen BPMs, no beam, or a noise-free simulation) or no shot is usable. The run is
+    stopped with this error instead (the user's decision of 2026-12-10 evening).
+    """
+    names = [str(n) for n in names]
+    for plane in "xy":
+        sigma = table.sigma(names, plane)
+        if not np.any(np.isfinite(sigma) & (sigma > 0)):
+            used = [table.shots_used.get(n, (0, 0))[0 if plane == "x" else 1] for n in names]
+            left = [table.shots_excluded.get(n, (0, 0))[0 if plane == "x" else 1] for n in names]
+            detail = (f"; about {int(np.median(left))} of {int(np.median(used) + np.median(left))} shots per BPM were "
+                      f"left out (no beam, repeated readings or far off)") if any(used) or any(left) else ""
+            raise NoNoiseError(
+                f"no BPM noise in {plane}: none of the {len(names)} selected BPMs has a sigma in {table.source}"
+                f"{detail}. Every actuator would be skipped, so SysID stops here. Check that the beam is on and the "
+                f"BPMs update shot by shot, then START again in a new folder (a noise-free simulation reads the same "
+                f"value at every shot: use tests/sim_gui_launcher.py, which gives the model the BPM noise)")
+
+
 @dataclass
 class NoiseTable:
     """sigma of each BPM and plane in the BPM unit, with where it came from."""

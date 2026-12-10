@@ -445,6 +445,9 @@ class CombinedWorker(QMWorker):
             print(f"Stopping SysID: no usable BPM noise table ({exc})")
             self._abort_reason = f"no usable BPM noise table ({exc})"
             return None
+        # no sigma at all in a plane: an error that stops the run with a message (2026-12-10 evening; before, every
+        # actuator was skipped as "no downstream BPM with a noise value" within seconds)
+        ab.require_sigma(table, self.bpms)
         missing = [name for name in self.bpms if name not in table.sigma_x and name not in table.sigma_y]
         print("  " + table.summary(self.bpms, self.bpm_unit))
         if not getattr(table, "measured_now", False) and not self._noise_file_matches(table):

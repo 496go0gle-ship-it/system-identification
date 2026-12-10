@@ -497,3 +497,17 @@ def test_probe_with_the_limit_on_change():
     ok, _, _ = ab.probe_check(["A", "B"], [0.1, 5.0], [0, 0], [0.1, 2.5], [0, 0], 0.01, ab.BoundsSettings())
     assert ok
 
+
+
+# --- no sigma in a plane stops the run (2026-12-10 evening) ----------------------------------------------
+def test_no_sigma_in_a_plane_raises():
+    same = np.ones((100, 3))  # every shot reads the same value (frozen BPMs or a noise-free model)
+    table = ab.NoiseTable.from_shots(["A", "B", "C"], same, same, source="test", settings=ab.BoundsSettings())
+    with pytest.raises(ab.NoNoiseError, match="no BPM noise in x"):
+        ab.require_sigma(table, ["A", "B", "C"])
+    # one BPM with a sigma in each plane is enough to go on (the others are left out of the S/N, as before)
+    ok = ab.NoiseTable({"A": 0.01}, {"B": 0.02}, source="test")
+    ab.require_sigma(ok, ["A", "B", "C"])
+    # sigma 0 counts as no sigma
+    with pytest.raises(ab.NoNoiseError, match="no BPM noise in y"):
+        ab.require_sigma(ab.NoiseTable({"A": 0.01}, {"B": 0.0}, source="test"), ["A", "B"])

@@ -320,7 +320,7 @@ def summary(folder, events, seconds, chosen=(), movers=()):
     planes = sum(2 if name in movers else 1 for name in chosen if name in movers or name.upper().startswith("Z")) or 10
     ok = len(decisions) == planes and len(final) == planes and len(data) == 2 * len(accepted)
     kept = [label for label, info in decisions.items() if info.get("decision") == "accepted: below the target, kept"]
-    print(f"[selftest] {'OK' if ok else 'NOT OK'}: all {planes} judged ({len(accepted)} accepted"
+    print(f"[selftest] {'OK' if ok else 'NOT OK'}: {len(final)} of {planes} judged ({len(accepted)} accepted"
           + (f", {len(kept)} of them kept below the target" if kept else "")
           + (f"; skipped {', '.join(skipped)}" if skipped else "")
           + "), only accepted pairs left in the folder")
