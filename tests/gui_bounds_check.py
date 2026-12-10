@@ -127,16 +127,44 @@ def main(sim_folder, out_dir):
     window._start_button_clicked = lambda: started.append(window._read_bounds_settings()
                                                           and window._bounds_settings.retry_skipped)
     asked = []
-    QMessageBox.question = staticmethod(lambda parent, title, text, *a, **k: asked.append(text)
-                                        or QMessageBox.StandardButton.Cancel)
+    window._ask_retake = lambda text, info, details: asked.append((text, details)) and False
     window._retake_skipped_clicked()
-    cancelled = not started and asked and "ZV10X" in asked[0]
-    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+    cancelled = not started and asked and "ZV10X" in asked[0][0]
+    window._ask_retake = lambda *a: True
     window._retake_skipped_clicked()
     window._read_bounds_settings()
     check("START does not retake; the button asks with the list and retakes only on Yes, once",
           normal is False and cancelled and started == [True] and window._bounds_settings.retry_skipped is False,
           f"START {normal}, retake {started}, after {window._bounds_settings.retry_skipped}")
+    # 2026-12-10 evening: 63 skipped actuators made a box taller than the screen; now at most 10 names and one line per
+    # reason, the whole list under "Show Details...", and the real box closes with Esc (Cancel)
+    many = {f"ZV{i}X#0": {"decision": ab.SKIP_NO_DOWNSTREAM if i % 9 else ab.SKIP_ATTEMPTS, "reason": "r", "final": True}
+            for i in range(63)}
+    with open(os.path.join(skipped_folder, "sysid_settings.json"), "w") as f:
+        json.dump({"decisions": many}, f)
+    asked.clear()
+    window._ask_retake = lambda text, info, details: asked.append((text, info, details)) and False
+    window._retake_skipped_clicked()
+    text, info, details = asked[0]
+    del window._ask_retake
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QMessageBox as Box
+    seen = {}
+
+    def close_with_esc():
+        for widget in APP.topLevelWidgets():
+            if isinstance(widget, Box) and widget.isVisible():
+                seen["height"] = widget.sizeHint().height()
+                widget.grab().save(os.path.join(out_dir, "retake_question.png"))
+                widget.reject()  # what Esc does
+    QTimer.singleShot(300, close_with_esc)
+    answer = gui.MainWindow._ask_retake(window, text, info, details)
+    window._refresh_retake_label()
+    label_63 = window.retake_label.text()
+    check("63 skipped: the panel names 10 and the count", "and 53 more" in label_63, label_63)
+    check("63 skipped: the question is short (10 names, one line per reason, the list in the details), Esc = no retake",
+          len(text.split("\n")) <= 12 and "and 53 more" in text and details.count("\n") == 62 and answer is False
+          and seen.get("height", 9999) < 700, f"{len(text.split(chr(10)))} lines, box height {seen.get('height')} px")
     del window._start_button_clicked
     window.working_directory_input.setText(sim_folder)
 

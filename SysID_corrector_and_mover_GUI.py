@@ -18,6 +18,7 @@ lower bound (S/N of the downstream BPMs) and upper bounds (BPM reading, hardware
 system_identification/amplitude_bounds.py and corrector-mover-bba-notes/sysid-requirements-review-1209.md.
 """
 
+import collections
 import dataclasses
 import json
 import os
@@ -113,6 +114,29 @@ def match_selection(requested, offered, movers, quadrupoles=()):
         else:
             ignored[raw] = "not in this window's list"
     return found, ignored
+
+
+# A message box taller than the screen cannot be closed (its buttons are off the screen; 2026-12-10 evening):
+# past this many lines the rest goes under "Show Details..." (a box that scrolls)
+MESSAGE_MAX_LINES = 20
+
+
+def show_message(parent, kind, title, text, max_lines=MESSAGE_MAX_LINES):
+    """QMessageBox.information / warning / critical that stays on the screen (Esc closes it)."""
+    text = str(text)
+    lines = text.split("\n")
+    if len(lines) <= max_lines:
+        return getattr(QMessageBox, kind)(parent, title, text)
+    box = QMessageBox(parent)
+    box.setIcon({"information": QMessageBox.Icon.Information, "warning": QMessageBox.Icon.Warning,
+                 "critical": QMessageBox.Icon.Critical}[kind])
+    box.setWindowTitle(title)
+    box.setText("\n".join(lines[:max_lines - 1])
+                + f"\n... {len(lines) - max_lines + 1} more line(s) under 'Show Details...'")
+    box.setDetailedText(text)
+    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    box.setEscapeButton(QMessageBox.StandardButton.Ok)
+    return box.exec()
 
 
 def _ignored_text(ignored):
@@ -1323,7 +1347,7 @@ class MainWindow(CorrectorSysIDWindow):
         if record:
             message = self._restore_settings(record)
             print(message.replace("\n", " | "))
-            QMessageBox.information(self, "SysID settings", message)
+            show_message(self, "information", "SysID settings", message)
 
     def _restore_settings(self, record):
         s = record.get("settings") or {}
@@ -1644,7 +1668,10 @@ class MainWindow(CorrectorSysIDWindow):
             return
         skipped = self._skipped_in_folder()
         if skipped:
-            label.setText(f"Skipped in this folder: {len(skipped)} ({', '.join(s[0] for s in skipped)}). "
+            names = ", ".join(s[0] for s in skipped[:self.RETAKE_NAMES_SHOWN])
+            if len(skipped) > self.RETAKE_NAMES_SHOWN:
+                names += f", ... and {len(skipped) - self.RETAKE_NAMES_SHOWN} more"
+            label.setText(f"Skipped in this folder: {len(skipped)} ({names}). "
                           "START does not take them again; 'Retake skipped actuators' does.")
         else:
             label.setText("Skipped in this folder: none.")
@@ -1661,16 +1688,39 @@ class MainWindow(CorrectorSysIDWindow):
             QMessageBox.information(self, title, f"No actuator was skipped in\n{folder or '(no data folder)'}")
             self._refresh_retake_label()
             return
-        names = "\n".join(f"  {label}: {decision}" for label, decision, _ in skipped)
-        answer = QMessageBox.question(
-            self, title,
-            f"Take these {len(skipped)} actuator(s) again in\n{folder}\n\n{names}\n\n"
-            f"Each starts again from the initial amplitude of the window, with {self.max_attempts_spinbox.value()} tries "
-            "(the same as an actuator not taken yet). Accepted actuators are kept as they are, and the BPM noise "
-            "measured at the first START of this folder is used.")
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self._start_retake()
+        # short enough for any screen (2026-12-10 evening: a list of 63 lines went off the screen with its buttons):
+        # up to RETAKE_NAMES_SHOWN names, one line per reason; the whole list under "Show Details..."
+        labels = [label for label, _, _ in skipped]
+        shown = ", ".join(labels[:self.RETAKE_NAMES_SHOWN])
+        if len(labels) > self.RETAKE_NAMES_SHOWN:
+            shown += f", ... and {len(labels) - self.RETAKE_NAMES_SHOWN} more"
+        counts = collections.Counter(decision for _, decision, _ in skipped)
+        why = "\n".join(f"  {n} x {decision}" for decision, n in counts.most_common())
+        text = (f"Take {len(skipped)} skipped actuator(s) again in this folder?\n{folder}\n\n{shown}\n\n"
+                f"Why they were skipped:\n{why}")
+        info = (f"Each starts again from the initial amplitude of the window, with {self.max_attempts_spinbox.value()} "
+                "tries (the same as an actuator not taken yet). Accepted actuators are kept as they are, and the BPM "
+                "noise measured at the first START of this folder is used. Esc or Cancel: nothing is taken.")
+        details = "\n".join(f"{label}: {decision}" + (f" ({reason})" if reason else "") for label, decision, reason in skipped)
+        if self._ask_retake(text, info, details):
+            self._start_retake()
+
+    RETAKE_NAMES_SHOWN = 10
+
+    def _ask_retake(self, text, info, details):
+        """The question of 'Retake skipped actuators': True only for the Retake button (Esc and Cancel: False)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Retake skipped actuators")
+        box.setText(text)
+        box.setInformativeText(info)
+        box.setDetailedText(details)
+        retake = box.addButton("Retake", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is retake
 
     def _start_retake(self):
         """START on the data folder with the skipped actuators taken again (the flag is used once)."""
@@ -1957,8 +2007,8 @@ class MainWindow(CorrectorSysIDWindow):
             found, ignored = match_selection(names, items, self.mover_names, quadrupoles)
             print(selection_report(filename, found, ignored, self.mover_names))
             if not found:
-                QMessageBox.warning(self, "Load actuators", f"No actuator of this window is listed in\n{filename}\n\n"
-                                    + _ignored_text(ignored))
+                show_message(self, "warning", "Load actuators", f"No actuator of this window is listed in\n{filename}\n\n"
+                             + _ignored_text(ignored))
                 return
             if self.pattern_corrs_input.text().strip():
                 # A pattern would re-select the list the next time it is applied
@@ -1968,7 +2018,7 @@ class MainWindow(CorrectorSysIDWindow):
             self.correctors_list.clearSelection()
             for name in found:
                 items[name].setSelected(True)
-            QMessageBox.information(self, "Load actuators", selection_report(filename, found, ignored, self.mover_names))
+            show_message(self, "information", "Load actuators", selection_report(filename, found, ignored, self.mover_names))
         except Exception as exc:
             QMessageBox.critical(self, "Load actuators", f"Could not load the selection:\n{exc}")
 

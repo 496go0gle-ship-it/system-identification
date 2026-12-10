@@ -232,3 +232,10 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
 - On the machine, BPMs that repeat the same value during the noise measurement now stop the run too (every actuator used to be skipped).
 - `tests/sim_gui_launcher.py`: the summary says "N of M judged" (it said "all M judged" whatever was judged).
 - **Checked:** 37 unit tests pass. On a noise-free model (`--model-noise --jitter 0 --resolution 0`) START stops after 2 s with "no BPM noise in x: none of the 24 selected BPMs has a sigma ...", no decision and no DATA file; the usual simulation (8 actuators, 10 planes) accepts all 10.
+
+## The retake question fits on the screen (2026-12-10 evening)
+- **What happened:** in a folder with 63 skipped actuators, "Retake skipped actuators" listed one actuator per line; the box was taller than the screen, its buttons were off the screen and it could not be closed (the user).
+- **Question:** at most 10 names ("... and 53 more"), one line per reason ("56 x skipped: ..."); the whole list is under "Show Details..." (a box that scrolls). Buttons "Retake" and "Cancel"; Cancel is the default and Esc is Cancel (nothing is taken). About 300 px high for 63 actuators.
+- **Panel:** "Skipped in this folder: ..." names at most 10 too.
+- **Other long boxes:** `show_message` puts the lines past 20 under "Show Details..."; used for the settings restored from a record and for Load actuators (loaded and not loaded names).
+- **Checked:** 25 window checks (new: the 63-actuator question is 8 lines and about 300 px high and Esc does not retake; the panel text) and 37 unit tests pass.
