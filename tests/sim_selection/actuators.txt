@@ -1,0 +1,4 @@
+# Actuators of the RF-Track simulation (tests/sim_gui_launcher.py selects them already).
+# "Load actuators" in the SysID window reads this file; '#' starts a comment.
+ZH1X ZV4X ZH7X ZH8X ZV10X ZH1FF
+QF9AFF QD4BFF
