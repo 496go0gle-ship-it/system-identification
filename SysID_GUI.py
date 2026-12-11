@@ -1,4 +1,5 @@
 import system_identification
+from system_identification.amplitude_bounds import difference_error
 from datetime import datetime
 import numpy as np
 from machine_interfaces.Backend.SaveOrLoad import SaveOrLoad
@@ -289,9 +290,7 @@ class Worker(QObject):
                 Op, Om = orbits["p"], orbits["m"]
                 Diff_x = (Op['x'] - Om['x']) / 2.0
                 Diff_y = (Op['y'] - Om['y']) / 2.0
-                nsamples = max(1, int(np.asarray(Op['stdx']).size))
-                Err_x = np.sqrt(np.square(Op['stdx']) + np.square(Om['stdx'])) / np.sqrt(nsamples)
-                Err_y = np.sqrt(np.square(Op['stdy']) + np.square(Om['stdy'])) / np.sqrt(nsamples)
+                Err_x, Err_y = difference_error(Op, Om)  # 2026-12-11: divided by the shots, with the 1/2
                 if measured_this_corr:
                     self.plot_data.emit(Diff_x, Err_x, Diff_y, Err_y, self.bpms, corrector)
                     self.progress_value = self.progress_value + 1

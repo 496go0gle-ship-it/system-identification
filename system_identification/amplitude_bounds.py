@@ -381,6 +381,24 @@ def state_orbit(state, names):
     return out
 
 
+def difference_error(plus, minus):
+    """Error bar of dO = (O+ - O-) / 2 at each BPM (2026-12-11): sqrt(s+^2 / N+ + s-^2 / N-) / 2.
+
+    plus / minus: State.get_orbit of the two states; s = stdx / stdy, the spread of the shots of the state at each
+    BPM; N = nshots, the shots read in the state. Before, the windows divided by the square root of the number of
+    BPMs (the size of stdx) and left out the 1/2. N counts every shot read, also those get_orbit left out (no beam,
+    outliers), so with left-out shots the bar is a little small. Only the plot uses it, not S/N or R.
+    """
+    bars = []
+    for spread in ("stdx", "stdy"):
+        variance = 0.0
+        for orbit in (plus, minus):
+            n = max(1, int(orbit.get("nshots", 1) or 1))
+            variance = variance + np.square(np.asarray(orbit[spread], float)) / n
+        bars.append(np.sqrt(variance) / 2.0)
+    return bars[0], bars[1]
+
+
 def beam_per_shot(x, y, min_fraction):
     """True for each shot in which at least min_fraction of the BPMs read (finite and not both 0)."""
     x, y = np.atleast_2d(x), np.atleast_2d(y)

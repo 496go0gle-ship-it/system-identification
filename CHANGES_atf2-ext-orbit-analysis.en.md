@@ -260,3 +260,8 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
   - All 0 at START: the values of an earlier run of the folder that switched them off without setting them back are used; otherwise they stay 0 (WARNING in the log). The old window (`SysID_GUI.py`) is unchanged.
 - `tests/sim_gui_launcher.py --amps` (supplies as on the machine) and `--no-ma-rounding` (the behaviour before); `tests/sim_bba_gui_launcher.py --sextupoles-on`, and its selftest switches the sextupoles as the window does and prints the orbit before and after they are set back.
 - **Checked:** 40 unit tests, 25 window checks; default 10 planes accepted with the sextupoles off and set back; `--amps` 10 accepted (7 roundings); `--amps --no-ma-rounding` 6 of 10 skipped as "setting not confirmed".
+
+## Error bars of the readings plot (2026-12-11)
+- The bar of dO = (O+ - O-) / 2 was sqrt(s+^2 + s-^2) / sqrt(number of BPMs): the length of `stdx` was used as the number of shots and the 1/2 was missing (both windows, since `3a494b6`).
+- It is now sqrt(s+^2 / N+ + s-^2 / N-) / 2 with N the shots of each state (`amplitude_bounds.difference_error`, used by both windows). Only the plot uses it; S/N and R are unchanged.
+- Checked: unit test against 4000 re-reads of a pair (within 5 %); on a sim folder (24 BPMs, 10 shots) the old bar was 1.29 x the new one and the new one is 0.91-1.00 x sigma / sqrt(2N); 25 window checks and the `--amps` selftest pass.

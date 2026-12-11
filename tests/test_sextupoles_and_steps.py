@@ -71,3 +71,24 @@ def test_values_to_restore():
     values, source = sx.values_to_restore(dict(NOMINAL), {"before": {n: 1.0 for n in NOMINAL}})
     assert values == NOMINAL
     assert sx.all_zero(now.values()) and not sx.all_zero(NOMINAL.values()) and not sx.all_zero([])
+
+
+def test_difference_error_matches_the_spread_of_d_o():
+    """The error bar of dO = (O+ - O-) / 2 is the spread dO has when the pair is read again (2026-12-11)."""
+    rng = np.random.default_rng(1)
+    sigma, n, bpms, repeats = np.array([0.01, 0.05, 0.2]), 10, 3, 4000
+
+    def orbit(shots):  # as State.get_orbit: mean and population spread over the shots
+        return {"x": shots.mean(axis=0), "y": shots.mean(axis=0), "stdx": shots.std(axis=0),
+                "stdy": shots.std(axis=0), "nshots": shots.shape[0]}
+
+    d_o, bars = [], []
+    for _ in range(repeats):
+        plus, minus = orbit(rng.normal(0, sigma, (n, bpms))), orbit(rng.normal(0, sigma, (n, bpms)))
+        d_o.append((plus["x"] - minus["x"]) / 2.0)
+        bars.append(ab.difference_error(plus, minus)[0])
+    spread, bar = np.std(d_o, axis=0), np.sqrt(np.mean(np.square(bars), axis=0))
+    assert np.allclose(spread, sigma / np.sqrt(2 * n), rtol=0.05)
+    assert np.allclose(bar, spread * np.sqrt((n - 1) / n), rtol=0.05)   # get_orbit's spread has no n-1
+    x, y = ab.difference_error({"stdx": [0.0], "stdy": [0.02], "nshots": 4}, {"stdx": [0.0], "stdy": [0.02], "nshots": 4})
+    assert x[0] == 0.0 and abs(y[0] - 0.02 / np.sqrt(8)) < 1e-12

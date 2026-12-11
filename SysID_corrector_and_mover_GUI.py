@@ -345,9 +345,7 @@ class CombinedWorker(QMWorker):
         orbit_plus, orbit_minus = plus.get_orbit(self.bpms), minus.get_orbit(self.bpms)
         diff_x = (orbit_plus["x"] - orbit_minus["x"]) / 2.0
         diff_y = (orbit_plus["y"] - orbit_minus["y"]) / 2.0
-        nsamples = max(1, int(np.asarray(orbit_plus["stdx"]).size))
-        err_x = np.sqrt(np.square(orbit_plus["stdx"]) + np.square(orbit_minus["stdx"])) / np.sqrt(nsamples)
-        err_y = np.sqrt(np.square(orbit_plus["stdy"]) + np.square(orbit_minus["stdy"])) / np.sqrt(nsamples)
+        err_x, err_y = ab.difference_error(orbit_plus, orbit_minus)  # 2026-12-11: divided by the shots, with the 1/2
         return diff_x, err_x, diff_y, err_y
 
     def _pause_after_measurement(self, seconds):
