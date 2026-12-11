@@ -92,3 +92,13 @@ def test_difference_error_matches_the_spread_of_d_o():
     assert np.allclose(bar, spread * np.sqrt((n - 1) / n), rtol=0.05)   # get_orbit's spread has no n-1
     x, y = ab.difference_error({"stdx": [0.0], "stdy": [0.02], "nshots": 4}, {"stdx": [0.0], "stdy": [0.02], "nshots": 4})
     assert x[0] == 0.0 and abs(y[0] - 0.02 / np.sqrt(8)) < 1e-12
+
+
+def test_an_unread_sextupole_is_never_written():
+    """A value the PV did not give (NaN) is never written (2026-12-11)."""
+    import pytest
+    itf = FakeSextupoles(NOMINAL)
+    assert sx.unread({"SF6FF": 1.0, "SD4FF": np.nan}) == ["SD4FF"] and sx.unread(NOMINAL) == []
+    with pytest.raises(sx.SextupoleError, match="SD4FF"):
+        sx.set_and_wait(itf, {"SF6FF": 0.0, "SD4FF": np.nan}, sleep=lambda s: None)
+    assert itf.bdes == NOMINAL  # nothing written, not even SF6FF

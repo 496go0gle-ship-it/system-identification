@@ -39,6 +39,11 @@ def read(interface, names):
     return {n: (float(bdes[order[n]]), float(bact[order[n]])) for n in names if n in order}
 
 
+def unread(values):
+    """Names whose value is not a number: the PV gave no value (2026-12-11). Such a value is never written."""
+    return [str(n) for n, v in values.items() if not np.isfinite(float(v))]
+
+
 def all_zero(values, tolerance=TOLERANCE):
     values = [float(v) for v in values]
     return bool(values) and all(abs(v) <= tolerance for v in values)
@@ -68,6 +73,9 @@ def set_and_wait(interface, targets, *, tolerance=TOLERANCE, wait_s=WAIT_S, poll
 
     Returns (ok, {name: (setpoint, readback)}, seconds waited, {name: readback} of those still off)."""
     names = list(targets)
+    missing = unread(targets)
+    if missing:  # 2026-12-11: a value that could not be read is never written
+        raise SextupoleError(f"no value to set for {', '.join(missing)} (not read); nothing written")
     interface.set_sextupoles(names, np.array([float(targets[n]) for n in names], dtype=float))
     t0 = clock()
     while True:

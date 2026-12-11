@@ -70,6 +70,7 @@ SKIP_READING = "skipped: reading limit"
 SKIP_HARDWARE = "skipped: hardware limit"
 SKIP_ATTEMPTS = "skipped: attempts used up"
 SKIP_NO_DOWNSTREAM = "skipped: no downstream BPM with a noise value"
+SKIP_UNREAD = "skipped: setting not read"  # the setting before the move gave no value: nothing is written (2026-12-11)
 
 # What the BPM limit is applied to (2026-12-10 evening, the user's request: a switch)
 LIMIT_READING = "reading"    # the reading itself, |O0 +/- dO| <= limit (a BPM already beyond it is left out)

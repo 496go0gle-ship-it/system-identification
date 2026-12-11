@@ -265,3 +265,10 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
 - The bar of dO = (O+ - O-) / 2 was sqrt(s+^2 + s-^2) / sqrt(number of BPMs): the length of `stdx` was used as the number of shots and the 1/2 was missing (both windows, since `3a494b6`).
 - It is now sqrt(s+^2 / N+ + s-^2 / N-) / 2 with N the shots of each state (`amplitude_bounds.difference_error`, used by both windows). Only the plot uses it; S/N and R are unchanged.
 - Checked: unit test against 4000 re-reads of a pair (within 5 %); on a sim folder (24 BPMs, 10 shots) the old bar was 1.29 x the new one and the new one is 0.91-1.00 x sigma / sqrt(2N); 25 window checks and the `--amps` selftest pass.
+
+## An actuator whose setting gives no value is skipped and nothing is written (2026-12-11)
+- When the interface could not read a corrector it returned NaN; SysID used it as the setting before the move and wrote `+nan -> +nan A` to the supply (shown in the model).
+- The corrector current and the mover x / y / roll are read up to `SETTING_READS` = 3 times, 1 s apart; with no value the actuator is "skipped: setting not read" (`ab.SKIP_UNREAD`), nothing written, retakeable. Same in the old method.
+- Sextupoles: a sextupole without a value at START stops the run before anything is switched; `sextupoles.set_and_wait` never writes NaN (also in the BBA window).
+- The interface side (reads together and read again, NaN never written) is change 8 of machine-interfaces.
+- **Checked (model, `--amps`, ZH1X and QD4BFF x / y):** first read NaN only: read again 1 s later, 3 of 3 accepted; every read NaN: 3 of 3 "skipped: setting not read", no NaN written (before the fix NaN was written to ZH1X); default 10 of 10 accepted; 42 unit tests, 25 window checks, BBA selftest pass.

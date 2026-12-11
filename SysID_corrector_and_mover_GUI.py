@@ -80,6 +80,10 @@ MOVER_TOLERANCE_UM = 15.0  # same tolerance as apply_qmag_xyroll in the ATF2 int
 CORRECTOR_STEP_A = 1e-3
 CORRECTOR_TOLERANCE_A = 1e-3
 CORRECTOR_SETTLE_S = 10.0
+# The setting before a move (corrector current, mover x / y / roll) is read up to this many times, 1 s apart
+# (2026-12-11). A PV that does not answer gives NaN; before, that NaN became the + / - setting and was written to
+# the supply (the model showed "+nan -> +nan A"). Still no value: the actuator is skipped, nothing is written.
+SETTING_READS = 3
 LOW_SNR = 3.0  # an excitation whose orbit change is below this many times the BPM noise is flagged
 
 
@@ -231,6 +235,10 @@ class CombinedWorker(QMWorker):
             return
         now = sx.read(self.interface, names)
         setpoints = {n: v[0] for n, v in now.items()}
+        missing = sx.unread(setpoints) + [n for n in names if n not in setpoints]
+        if missing:  # 2026-12-11: without the values read now they could not be set back: switch nothing
+            raise sx.SextupoleError(f"the sextupoles {', '.join(missing)} gave no value at START; SysID stops before "
+                                    f"anything is switched or moved")
         earlier = (self.record.data.get("sextupoles") if self.record is not None else None) or {}
         restore, source = sx.values_to_restore(setpoints, earlier)
         print(f"Sextupoles at START: {sx.text(setpoints)}")
@@ -694,11 +702,9 @@ class CombinedWorker(QMWorker):
         interface = self.interface
         s = self.bounds
         if axis is not None:
-            state0 = self._quadrupole_state(interface, name)
-            if state0 is None:
-                return None
-            x0, y0, roll0 = state0
-            before = x0 if axis == "x" else y0
+            x0, y0, roll0 = self._read_before(lambda: self._quadrupole_state(interface, name) or (np.nan,) * 3,
+                                              f"{name}:{axis}")
+            before = (x0 if axis == "x" else y0) if np.all(np.isfinite([x0, y0, roll0])) else np.nan
             cap = self.mover_max_x if axis == "x" else self.mover_max_y
             room = ab.hardware_room(before, s.mover_limit_um, cap)
             amplitude = float(self.hkicks[index] if axis == "x" else self.vkicks[index])
@@ -724,7 +730,8 @@ class CombinedWorker(QMWorker):
         else:
             print(f"Corrector {name} not in h/v correctors")
             return None
-        before = float(np.asarray(interface.get_correctors(name)["bdes"], dtype=float).ravel()[0]) + 0.0
+        before = self._read_before(
+            lambda: float(np.asarray(interface.get_correctors(name)["bdes"], dtype=float).ravel()[0]) + 0.0, name)
         room = ab.hardware_room(before, s.corrector_limit)
         if cap > 0:  # Max strength of the window: the setting is clamped there, so keep both sides inside it
             room = min(room, cap - abs(before))
@@ -736,6 +743,20 @@ class CombinedWorker(QMWorker):
             return self._write_corrector(name, before)
 
         return before, amplitude, room, (plane,), self.corrector_unit, apply, restore
+
+    def _read_before(self, read, label):
+        """read() up to SETTING_READS times, 1 s apart, until every value is a number (2026-12-11)."""
+        value = read()
+        for attempt in range(1, SETTING_READS + 1):
+            if attempt > 1:
+                value = read()
+            if np.all(np.isfinite(np.asarray(value, dtype=float))):
+                return value
+            more = "; reading again in 1 s" if attempt < SETTING_READS else ""
+            print(f"  {label}: the setting before the move gave no value (read {attempt}/{SETTING_READS}){more}")
+            if attempt < SETTING_READS:
+                self._pause_after_measurement(1.0)
+        return value
 
     def _corrector_step(self):
         """Step of the corrector supplies: 1 mA when the correctors are in A (the machine), else 0 (no rounding)."""
@@ -788,6 +809,13 @@ class CombinedWorker(QMWorker):
             return
         before, amplitude, room, planes, unit, apply, restore = controls
         attempt = 0
+        if not np.isfinite(before):  # 2026-12-11: never move from a setting that could not be read
+            info = {"decision": ab.SKIP_UNREAD, "attempts": 0, "amplitude": amplitude, "final": True,
+                    "reason": f"the setting before the move gave no value in {SETTING_READS} reads; nothing written"}
+            print(f"{label}: {info['decision']} ({info['reason']})")
+            self._set_decision(label, iteration, info)
+            self._finish_actuator(label, iteration, info, measured_now=False)
+            return
         if complete and not earlier:
             # a pair with no decision (taken before the bounds were used, or the program ended before judging it):
             # judge it with the amplitude it was taken with, as the record has it
@@ -1181,7 +1209,11 @@ class CombinedWorker(QMWorker):
         def set_corrector(current):
             return self._write_corrector(corrector, ab.on_grid(current, self._corrector_step()))
 
-        initial = float(np.asarray(interface.get_correctors(corrector)["bdes"], dtype=float).ravel()[0]) + 0.0  # no "-0" in the log
+        initial = self._read_before(  # no "-0" in the log
+            lambda: float(np.asarray(interface.get_correctors(corrector)["bdes"], dtype=float).ravel()[0]) + 0.0, corrector)
+        if not np.isfinite(initial):
+            print(f"Skipping {corrector}: its setting gave no value in {SETTING_READS} reads; nothing written")
+            return
         changed = measured = skipped = False
         states = {}
         for sign in "+-":
@@ -1231,8 +1263,9 @@ class CombinedWorker(QMWorker):
     # --- quadrupole movers (same procedure as SysID_QM_GUI.QMWorker) --------------------
     def _measure_mover(self, index, magnet, iteration):
         interface = self.interface
-        state0 = self._quadrupole_state(interface, magnet)
-        if state0 is None:
+        state0 = self._read_before(lambda: self._quadrupole_state(interface, magnet) or (np.nan,) * 3, magnet)
+        if not np.all(np.isfinite(state0)):
+            print(f"Skipping {magnet}: its position gave no value in {SETTING_READS} reads; nothing moved")
             return
         x0, y0, roll0 = state0
 
