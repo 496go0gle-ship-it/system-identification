@@ -248,3 +248,15 @@ For `ATF2_Ext` and `ATF2_Ext_RFT` only the 22 final-focus quadrupoles are offere
 ## BBA launcher: Triangular on (2026-12-10 evening)
 - `tests/sim_bba_gui_launcher.py --triangular` opens the window with "Force triangular matrix" ticked (default off).
 - **Result** (the user's `SIM_ATF2_Ext_bounds_20261210_213429_dO1mm`, movers offset 100 um rms, 10 iterations, 3 runs each): true orbit rms x/y 668/3194 um -> 12-13/21-23 um with Triangular off and 12-13/20-22 um on. The 150 upstream elements Triangular zeroes were all below S/N 3 already, so R is the same with it on and off.
+
+## Correctors in whole mA; sextupoles off during SysID and set back (2026-12-11)
+- **Instruction (2026-12-11):** round to whole mA; switch the sextupoles off for SysID and set them back when it ends.
+- **1 mA:** the ATF2 supplies read back in 1 mA steps and `InterfaceATF2_Ext.set_correctors` gives up when the readback is not within 0.1 mA in 1 s (3 tries). The proportional amplitudes of the 1 mm method are not whole mA, so those correctors were skipped as "setting not confirmed" (on 11/19 the 8 correctors with such amplitudes were not measured in the second round).
+  - Correctors in A: the amplitude is rounded to whole mA right before a pair (at least 1 mA, rounded down at the limit, skipped as hardware limit when less than 1 mA of room); the settings written are whole mA.
+  - When the interface still gives up, a readback within 1 mA in 10 s is accepted (as BBA, `4e2350c`). gauss*m (RF-Track) is not rounded.
+- **Sextupoles:** the window already called `switch_off_sextupoles` / `reset_sextupoles`, but the values were kept in memory only, 1 s per magnet, and nothing stopped. On 11/19 the sextupoles were nominal up to 16:20 and 0 in every folder from 16:54 on and all of 11/20.
+  - The combined worker reads them before the noise measurement, writes them to the record (`sextupoles`: before, source, off_at, restored_at), sets 0 and waits up to 60 s for every readback within 0.01 A; otherwise the run stops with an error before anything moves.
+  - When the run ends (finished, STOP, error) the window sets the recorded values back and waits up to 60 s; if not reached it shows the values to set by hand.
+  - All 0 at START: the values of an earlier run of the folder that switched them off without setting them back are used; otherwise they stay 0 (WARNING in the log). The old window (`SysID_GUI.py`) is unchanged.
+- `tests/sim_gui_launcher.py --amps` (supplies as on the machine) and `--no-ma-rounding` (the behaviour before); `tests/sim_bba_gui_launcher.py --sextupoles-on`, and its selftest switches the sextupoles as the window does and prints the orbit before and after they are set back.
+- **Checked:** 40 unit tests, 25 window checks; default 10 planes accepted with the sextupoles off and set back; `--amps` 10 accepted (7 roundings); `--amps --no-ma-rounding` 6 of 10 skipped as "setting not confirmed".

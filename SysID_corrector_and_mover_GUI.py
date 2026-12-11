@@ -52,8 +52,10 @@ from SysID_GUI import (
 )
 from SysID_QM_GUI import QMWorker
 from system_identification import amplitude_bounds as ab
+from system_identification import sextupoles as sx
 from system_identification.run_record import (SETTINGS_FILE, SysIDRecord, code_versions, excitation_entry,
                                               install_log, read_record, remove_log)
+from system_identification.run_record import now as now_text
 
 # Quadrupoles of the ATF2 extraction line whose movers can be driven: the final-focus
 # quadrupoles. Their mover read-backs (x, y, roll) are present in the machine data of
@@ -70,6 +72,14 @@ USABLE_MOVERS = {"ATF2_Ext": ATF2_EXT_MOVERS, "ATF2_Ext_RFT": ATF2_EXT_MOVERS}
 DEFAULT_MOVER_STEP_UM = 100.0
 DEFAULT_MOVER_RANGE_UM = 1000.0
 MOVER_TOLERANCE_UM = 15.0  # same tolerance as apply_qmag_xyroll in the ATF2 interfaces
+# Correctors in A (real ATF2 Ext): their supplies read back in 1 mA steps (11/20, ZV9X: -0.00804 A written, -0.00800 A
+# read), and InterfaceATF2_Ext.set_correctors gives up when the readback is not within 0.1 mA in 1 s (3 tries). On 11/19
+# the 8 correctors whose amplitude was not a whole mA were not measured in the second round. So the settings are
+# written in whole mA, and when the interface still gives up, a readback within 1 mA in 10 s is accepted (as BBA,
+# beam-based-alignment 4e2350c; 2026-12-11). Correctors in gauss*m (RF-Track) are not rounded.
+CORRECTOR_STEP_A = 1e-3
+CORRECTOR_TOLERANCE_A = 1e-3
+CORRECTOR_SETTLE_S = 10.0
 LOW_SNR = 3.0  # an excitation whose orbit change is below this many times the BPM noise is flagged
 
 
@@ -210,6 +220,38 @@ class CombinedWorker(QMWorker):
         self._sequence = list(sequence) if sequence is not None else self._read_sequence()
         self._baseline = None  # latest estimate of the orbit with nothing moved, {"x", "y"} in self.bpms order
         self.outcomes = []     # (label, iteration, decision, reason, attempts, amplitude, n_ok, n_down, max |dO|)
+        self.sextupoles_to_restore = None  # {name: value} once this worker has switched them off (sextupoles.py)
+
+    def _switch_off_sextupoles(self):
+        """FF sextupoles to 0 for the whole SysID, before the noise measurement; the window sets them back when the
+        run ends (finished, STOP or error). Raises SextupoleError when they do not read 0 (2026-12-11)."""
+        names = sx.names_of(self.interface)
+        if not names:
+            print("Sextupoles: this interface has none; nothing switched")
+            return
+        now = sx.read(self.interface, names)
+        setpoints = {n: v[0] for n, v in now.items()}
+        earlier = (self.record.data.get("sextupoles") if self.record is not None else None) or {}
+        restore, source = sx.values_to_restore(setpoints, earlier)
+        print(f"Sextupoles at START: {sx.text(setpoints)}")
+        if sx.all_zero(restore.values()):
+            print("  WARNING: every sextupole is already 0 at START (nothing to set back at the end). If they should "
+                  "be on, ask the operators for their values: they are not known here")
+        elif source != "read at START":
+            print(f"  they read 0 now: the values set back at the end are those of {source}: {sx.text(restore)}")
+        self.sextupoles_to_restore = restore
+        if self.record is not None:
+            self.record.update_sextupoles({"before": restore, "source": source, "read_at_start": setpoints,
+                                           "off_at": now_text(), "restored_at": None})
+            self.record.add_event("sextupoles off", {"before": restore, "source": source})
+        if sx.all_zero(setpoints.values()) and sx.all_zero(v[1] for v in now.values()):
+            return
+        ok, reading, waited, off = sx.set_and_wait(self.interface, {n: 0.0 for n in names})
+        if not ok:
+            raise sx.SextupoleError(
+                f"the sextupoles did not read 0 within {sx.WAIT_S:g} s ({sx.off_text({n: 0.0 for n in names}, off)}). "
+                f"SysID stops here; they are set back to {sx.text(restore)}")
+        print(f"Sextupoles switched off (all within {sx.TOLERANCE:g} of 0 after {waited:.1f} s); set back when the run ends")
 
     def _read_sequence(self):
         try:
@@ -364,6 +406,7 @@ class CombinedWorker(QMWorker):
             for axis in (("x", "y") if name in self.movers else (None,))
         )
         self._total_steps = max(pending, 1)
+        self._switch_off_sextupoles()
         movers = [name for name in self.correctors if name in self.movers]
         correctors = [name for name in self.correctors if name not in self.movers]
         print(f"SysID correctors + movers: {len(correctors)} correctors [{self.corrector_unit}] "
@@ -689,12 +732,39 @@ class CombinedWorker(QMWorker):
             room = min(room, cap - abs(before))
 
         def apply(value):
-            return interface.set_correctors(name, value) is not False
+            return self._write_corrector(name, ab.on_grid(value, self._corrector_step()))
 
         def restore():
-            return interface.set_correctors(name, before) is not False
+            return self._write_corrector(name, before)
 
         return before, amplitude, room, (plane,), self.corrector_unit, apply, restore
+
+    def _corrector_step(self):
+        """Step of the corrector supplies: 1 mA when the correctors are in A (the machine), else 0 (no rounding)."""
+        return CORRECTOR_STEP_A if str(self.corrector_unit).strip() == "A" else 0.0
+
+    def _write_corrector(self, name, value):
+        """Set one corrector. In A: when the interface gives up on its 0.1 mA readback check, wait up to
+        CORRECTOR_SETTLE_S for a readback within CORRECTOR_TOLERANCE_A (2026-12-11)."""
+        if self.interface.set_correctors(name, value) is not False:
+            return True
+        if not self._corrector_step():
+            return False
+        t0, readback = time.monotonic(), float("nan")
+        while True:
+            try:
+                readback = float(np.asarray(self.interface.get_correctors(name)["bact"], dtype=float).ravel()[0])
+            except Exception:
+                readback = float("nan")
+            if abs(readback - value) <= CORRECTOR_TOLERANCE_A + 1e-12:
+                print(f"  {name}: readback {readback:+.4f} A is within {CORRECTOR_TOLERANCE_A * 1e3:g} mA of "
+                      f"{value:+.4f} A after {time.monotonic() - t0:.1f} s more (the interface wants 0.1 mA): continuing")
+                return True
+            if time.monotonic() - t0 >= CORRECTOR_SETTLE_S:
+                print(f"  {name}: readback {readback:+.4f} A, target {value:+.4f} A: not within "
+                      f"{CORRECTOR_TOLERANCE_A * 1e3:g} mA after {CORRECTOR_SETTLE_S:g} s")
+                return False
+            time.sleep(0.2)
 
     def _measure_bounded(self, index, name, iteration, axis):
         """Attempts at one actuator: probe, + and -, judge (amplitude_bounds.evaluate_pair), accept / retake / skip."""
@@ -781,6 +851,22 @@ class CombinedWorker(QMWorker):
                 self._finish_actuator(label, iteration, info, measured_now=True)
                 return
             self._drop_old_half_pair(files, label, settings)
+            step = self._corrector_step() if axis is None else 0.0
+            if step and not all(os.path.isfile(f) for f in files.values()):
+                # what the supply can be set to: whole mA (2026-12-11)
+                rounded = ab.quantize_amplitude(amplitude, step, room)
+                if rounded <= 0:
+                    info = {"decision": ab.SKIP_HARDWARE, "reason": f"less than {step * 1e3:g} mA of room to the limit",
+                            "attempts": attempt, "amplitude": amplitude, "final": True}
+                    print(f"{label}: {info['decision']} ({info['reason']})")
+                    self._set_decision(label, iteration, info)
+                    self._finish_actuator(label, iteration, info, measured_now=attempt > 0)
+                    return
+                if abs(rounded - amplitude) > 1e-12:
+                    print(f"  {label}: amplitude {amplitude:.5g} -> {rounded:.5g} {unit} (the supply is set in "
+                          f"{step * 1e3:g} mA steps)")
+                    amplitude = rounded
+                    self._set_amplitude(index, axis, name, amplitude)
             states, measured, moved, probe_problem = {}, False, False, None
             try:
                 for sign in "+-":
@@ -1095,7 +1181,7 @@ class CombinedWorker(QMWorker):
             return value if max_current == 0.0 else max(-max_current, min(value, max_current))
 
         def set_corrector(current):
-            return interface.set_correctors(corrector, current) is not False
+            return self._write_corrector(corrector, ab.on_grid(current, self._corrector_step()))
 
         initial = float(np.asarray(interface.get_correctors(corrector)["bdes"], dtype=float).ravel()[0]) + 0.0  # no "-0" in the log
         changed = measured = skipped = False
@@ -1329,6 +1415,43 @@ class MainWindow(CorrectorSysIDWindow):
             if not started:
                 remove_log()
         return started
+
+    def _switch_off_sextupoles(self):
+        # the worker switches them off right before the noise measurement, with the values written to the record first
+        # and the readback waited for (CombinedWorker._switch_off_sextupoles, 2026-12-11)
+        return
+
+    def _reset_sextupoles(self):
+        """Set the sextupoles back to the values the worker recorded, wait for the readback, say so when not reached."""
+        worker = self.worker
+        targets = getattr(worker, "sextupoles_to_restore", None)
+        if not targets:
+            return
+        worker.sextupoles_to_restore = None
+        record = getattr(worker, "record", None)
+
+        def wait(seconds):
+            QApplication.processEvents()
+            time.sleep(seconds)
+
+        try:
+            ok, _now, waited, off = sx.set_and_wait(self.interface, targets, sleep=wait)
+            problem = "" if ok else sx.off_text(targets, off)
+        except Exception as exc:
+            ok, waited, problem = False, 0.0, str(exc)
+        if ok:
+            print(f"Sextupoles set back (all within {sx.TOLERANCE:g} after {waited:.1f} s): {sx.text(targets)}")
+            if record is not None:
+                record.update_sextupoles({"restored_at": now_text()})
+                record.add_event("sextupoles set back", {"values": targets})
+            return
+        print(f"WARNING: the sextupoles were not confirmed back at their values: {problem}")
+        if record is not None:
+            record.add_event("sextupoles not set back", {"values": targets, "problem": problem})
+        QMessageBox.warning(self, "Sextupoles",
+                            f"The FF sextupoles were not confirmed back at the values they had before SysID "
+                            f"({sx.WAIT_S:g} s):\n{problem}\n\nSet them by hand to:\n{sx.text(targets)}\n\n"
+                            f"(The values are also in sysid_settings.json of the data folder, under 'sextupoles'.)")
 
     def _on_mode_finished(self):
         super()._on_mode_finished()

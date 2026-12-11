@@ -57,6 +57,12 @@ def parse():
     parser.add_argument("--shots", type=int, default=10, help="shots per state")
     parser.add_argument("--initial", type=float, default=0.136, help="first corrector amplitude [gauss*m] (0.136 = 10 mA)")
     parser.add_argument("--mover-initial", type=float, default=100.0, help="first mover amplitude [um]")
+    parser.add_argument("--no-ma-rounding", action="store_true",
+                        help="with --amps: the window does not round to whole mA (the behaviour before 2026-12-11)")
+    parser.add_argument("--amps", action="store_true",
+                        help="correctors in A as on the machine (2026-12-11): 13.6 gauss*m per A, the supply gives whole "
+                             "mA and reads back in 1 mA steps, and set_correctors returns False when the readback is "
+                             "not within 0.1 mA (as InterfaceATF2_Ext); --initial is still given in gauss*m")
     parser.add_argument("--noise-shots", type=int, default=100)
     parser.add_argument("--change-min", type=float, default=1.0, help="target of the largest downstream |dO| [mm]")
     parser.add_argument("--actuators", default="",
@@ -82,6 +88,27 @@ def parse():
                              "--auto-events is given)")
     parser.add_argument("--timeout", type=float, default=1200.0, help="selftest: give up after this many seconds")
     return parser.parse_args()
+
+
+def fake_amp_supplies(itf, gm_per_a, step=1e-3, check=1e-4):
+    """The correctors of the model as the ATF2 supplies (2026-12-11): set and read in A; the supply gives the nearest
+    whole mA and reads back in 1 mA steps; set_correctors returns False when a readback is more than 0.1 mA from the
+    request (InterfaceATF2_Ext after its 3 tries). get_state uses these too, so the states are in A."""
+    model_get, model_set = itf.get_correctors, itf.set_correctors
+
+    def get_correctors(names=None):
+        c = model_get(names) if names is not None else model_get()
+        bdes = np.asarray(c["bdes"], float) / gm_per_a
+        return dict(c, bdes=bdes, bact=np.round(bdes / step) * step)
+
+    def set_correctors(names, values):
+        names = [names] if isinstance(names, str) else list(names)
+        values = np.atleast_1d(np.asarray(values, float))
+        supplied = np.round(values / step) * step
+        model_set(names, supplied * gm_per_a)
+        return bool(np.all(np.abs(supplied - values) <= check + 1e-12))
+
+    itf.get_correctors, itf.set_correctors = get_correctors, set_correctors
 
 
 def main():
@@ -145,6 +172,8 @@ def main():
             return b
 
     events = Injector(itf, args.auto_events, args.beam_off, noise=real)
+    if args.amps:
+        fake_amp_supplies(itf, simlib.GM_PER_A)
 
     # --- the SysID window, filled in --------------------------------------------------------------
     if args.selftest:
@@ -160,6 +189,16 @@ def main():
     window.mover_initial_x_input.setText(f"{args.mover_initial:g}")
     window.mover_initial_y_input.setText(f"{args.mover_initial:g}")
     window.corrector_limit_spinbox.setValue(5.0 * simlib.GM_PER_A)
+    if args.amps and args.no_ma_rounding:
+        gui.CORRECTOR_STEP_A = 0.0
+        print("Whole-mA rounding of the window switched off (--no-ma-rounding): the behaviour before 2026-12-11")
+    if args.amps:
+        window.corrs_unit = "A"
+        window.initial_hkick_settings.setText(f"{args.initial / simlib.GM_PER_A:g}")
+        window.initial_vkick_settings.setText(f"{args.initial / simlib.GM_PER_A:g}")
+        window.corrector_limit_spinbox.setValue(5.0)
+        print(f"Correctors in A (fake supplies: whole mA, readback in 1 mA steps, check 0.1 mA); first amplitude "
+              f"{args.initial / simlib.GM_PER_A:g} A")
     window.noise_shots_spinbox.setValue(args.noise_shots)
     window.change_min_spinbox.setValue(args.change_min)
     window.limit_on_combo.setCurrentIndex(window.limit_on_combo.findData(args.limit_on))

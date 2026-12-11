@@ -597,6 +597,25 @@ def hardware_room(setting_before, limit, cap=0.0):
     return room
 
 
+def on_grid(value, step):
+    """value on the grid of a supply that is set in steps of step (0: unchanged); "+0.0" so that no "-0" is shown."""
+    if not step or step <= 0:
+        return float(value)
+    return float(round(float(value) / step) * step) + 0.0
+
+
+def quantize_amplitude(amplitude, step, room):
+    """Amplitude a supply set in steps of step can give (2026-12-11; ATF2 correctors in A read back in 1 mA steps):
+    the nearest multiple of step, at least one step, and not above room (rounded down then). 0 when the room is
+    below one step. step 0: the amplitude unchanged."""
+    if not step or step <= 0:
+        return float(amplitude)
+    q = max(step, on_grid(amplitude, step))
+    if q > room + 1e-12:
+        q = math.floor(room / step + 1e-9) * step
+    return float(max(q, 0.0)) + 0.0
+
+
 def evaluate_pair(*, names, plus, minus, sigma_x, sigma_y, upstream, downstream, own, planes, amplitude,
                   hw_room, settings, outside_before=None, shots=None, last_attempt=False):
     """Judge one +/- pair. Returns a dict with the decision, the numbers behind it and the next amplitude.

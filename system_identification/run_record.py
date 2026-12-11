@@ -104,12 +104,12 @@ class SysIDRecord:
         self.path = os.path.join(folder, SETTINGS_FILE)
         self._lock = threading.Lock()
         self.data = {"record_version": RECORD_VERSION, "settings": {}, "runs": [], "excitations": [],
-                     "decisions": {}, "events": []}
+                     "decisions": {}, "events": [], "sextupoles": {}}
         try:
             old = read_record(folder)
             if old:
                 self.data.update({k: old.get(k, self.data[k])
-                                  for k in ("settings", "runs", "excitations", "decisions", "events")})
+                                  for k in ("settings", "runs", "excitations", "decisions", "events", "sextupoles")})
         except Exception as exc:
             print(f"WARNING: could not read {self.path} ({exc}); a new record is started")
         self.run_index = None
@@ -149,6 +149,15 @@ class SysIDRecord:
         with self._lock:
             self.data.setdefault("events", []).append({"time": now(), "run": self.run_index, "kind": kind,
                                                        **(info or {})})
+            self._write()
+
+    def update_sextupoles(self, info):
+        """The FF sextupoles of this folder: the values to set back ("before"), when they were switched off and set
+        back (2026-12-11; see sextupoles.py)."""
+        with self._lock:
+            block = self.data.get("sextupoles") or {}
+            block.update(info)
+            self.data["sextupoles"] = block
             self._write()
 
     def end(self, status, reason=""):

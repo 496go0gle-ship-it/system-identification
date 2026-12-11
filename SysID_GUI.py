@@ -836,7 +836,7 @@ class MainWindow(QMainWindow, SaveOrLoad):
             QMessageBox.warning(
                 self, "SysID restore",
                 f"Not every corrector was set back at its saved current before the {self._mode_label(mode)} measurement. Check the correctors on the machine.")
-        self.interface.switch_off_sextupoles()
+        self._switch_off_sextupoles()
 
         if mode==Mode.Orbit:
             #self.interface.reset_intensity()
@@ -1042,6 +1042,14 @@ class MainWindow(QMainWindow, SaveOrLoad):
         self.thread.start()
         return True
 
+    def _switch_off_sextupoles(self):
+        """Before a mode is measured (the combined window does this in its worker, with a record; 2026-12-11)."""
+        self.interface.switch_off_sextupoles()
+
+    def _reset_sextupoles(self):
+        """After a mode is measured."""
+        self.interface.reset_sextupoles()
+
     def _on_mode_finished(self):
         # Cleanup after thread is done
         try:
@@ -1053,7 +1061,7 @@ class MainWindow(QMainWindow, SaveOrLoad):
             print(e)
             QMessageBox.warning(self, "Warning", "Could not confirm the machine returned to its nominal state.")
         finally:
-            self.interface.reset_sextupoles()
+            self._reset_sextupoles()
         print("Restoring initial correctors' settings...")
         machine_state = self.state_class(filename=os.path.join(self.mode_dirs[self.current_mode], "machine_status.pkl"))
         if self._restore_actuators_state(machine_state) is False:

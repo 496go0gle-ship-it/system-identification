@@ -63,6 +63,9 @@ def parse():
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--model-noise", action="store_true", help="jitter 0.1 and 10 um at every BPM, no table")
     parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--sextupoles-on", action="store_true",
+                        help="untick 'FF sextupoles off during BBA' (2026-12-11): the sextupoles of the model stay as "
+                             "they are during the correction (default: off during BBA, set back at the end)")
     parser.add_argument("--triangular", action="store_true",
                         help="tick 'Force triangular matrix' (corrector columns 0 upstream of the corrector; the mover "
                              "columns are cut that way in any case, keeping the mover's own BPM)")
@@ -82,11 +85,11 @@ if ARGS.selftest:
 
 try:
     from PyQt6.QtCore import Qt  # noqa: E402
-    from PyQt6.QtWidgets import (QApplication, QLabel, QMessageBox, QPushButton, QVBoxLayout,  # noqa: E402
+    from PyQt6.QtWidgets import (QApplication, QLabel, QMessageBox, QPushButton, QTabWidget, QVBoxLayout,  # noqa: E402
                                  QWidget)
 except ImportError:
     from PyQt5.QtCore import Qt  # noqa: E402
-    from PyQt5.QtWidgets import (QApplication, QLabel, QMessageBox, QPushButton, QVBoxLayout,  # noqa: E402
+    from PyQt5.QtWidgets import (QApplication, QLabel, QMessageBox, QPushButton, QTabWidget, QVBoxLayout,  # noqa: E402
                                  QWidget)
 
 APP = QApplication.instance() or QApplication(sys.argv)
@@ -246,6 +249,7 @@ def main():
     w.lineEdit_6.setText("0.4")      # gain
     w.lineEdit_beta.setText("0")
     w.triangular_checkbox.setChecked(bool(args.triangular))
+    w.sextupoles_off_checkbox.setChecked(not args.sextupoles_on)
     w.subtract_jitter_checkbox.setChecked(False)
     w.max_horizontal_current_spinbox.setValue(0.46 * A_TO_GM)
     w.max_vertical_current_spinbox.setValue(0.74 * A_TO_GM)
@@ -257,7 +261,8 @@ def main():
         w.snr_cut_spinbox.setValue(snr_cut)
     w.snr_noise_input.setText(args.snr_noise)
     print("R: " + (f"only responses with S/N >= {snr_cut:g}" if snr_cut > 0 else "all responses")
-          + f"; Triangular {'on' if args.triangular else 'off'}")
+          + f"; Triangular {'on' if args.triangular else 'off'}; sextupoles "
+          + ("as they are during BBA" if args.sextupoles_on else "off during BBA"))
     w.setWindowTitle(w.windowTitle() + "  [SIMULATION: RF-Track model]")
     selected_bpms = [str(w.bpms_list.item(i).data(Qt.ItemDataRole.UserRole))
                      for i in range(w.bpms_list.count()) if w.bpms_list.item(i).isSelected()]
@@ -282,12 +287,29 @@ def main():
         with contextlib.redirect_stdout(captured):
             w._begin_run_record()
             w._running = True
-            w._start_combined_correction(silent=True)
+            w._sextupoles_to_restore = None
+            w._switch_off_sextupoles_checked()   # as _start_correction (2026-12-11)
+            try:
+                w._start_combined_correction(silent=True)
+            finally:
+                still_off = bool(w._sextupoles_to_restore)
+                before_back = orbit_text() if still_off else ""
+                w._set_back_sextupoles()
             w._end_run_record("finished", "")
         for line in captured.getvalue().splitlines():  # what the window logged about R
             if any(key in line for key in ("S/N", "elements", "Combined matrix", "BPMs left out", "kept=",
-                                           "All responses")):
+                                           "All responses", "Sextupoles", "sextupoles")):
                 print("  " + line.strip())
+        w.resize(1470, 900)
+        from_box = w.sextupoles_off_checkbox  # show the tab that holds the options
+        for tabs in w.findChildren(QTabWidget):
+            for i in range(tabs.count()):
+                if tabs.widget(i).isAncestorOf(from_box):
+                    tabs.setCurrentIndex(i)
+        w.grab().save(os.path.join(session, "bba_window_selftest.png"))  # the options as a 1470 px screen shows them
+        if before_back:
+            print("After the correction, sextupoles still off:\n" + before_back)
+            print("After the sextupoles were set back:")
         print(f"Selftest: {args.iterations} iteration(s) in {time.time() - t0:.0f} s\n" + orbit_text())
         return 0
 

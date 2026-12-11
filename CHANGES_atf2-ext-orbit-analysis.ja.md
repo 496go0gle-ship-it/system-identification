@@ -239,3 +239,21 @@
 - `tests/sim_bba_gui_launcher.py --triangular`：窓の「Force triangular matrix」をオンにして開く（既定はオフ）。
 - **きっかけ：** 本人「S/N 3 未満の応答の要素は 0 にして、Triangular オンにした上で補正できるか」。
 - **結果（本人の `SIM_ATF2_Ext_bounds_20261210_213429_dO1mm`、ムーバーを 100 µm rms ずらして 10 回、3 回ずつ）：** 真の軌道の rms x／y 668／3194 µm → Triangular オフ 12〜13／21〜23 µm、オン 12〜13／20〜22 µm。S/N 3 の切り捨てで、Triangular が 0 にする上流の 150 要素はすべて元から 0 になっていて、オンとオフの R は同じだった。
+
+## 補正電磁石を 1 mA 単位で書く・六極を SysID の間 0 にして終わったら戻す（2026-12-11）
+- **本人の指示（2026-12-11）：** 「1 mA 単位に丸めるのと、六極は SysID の時は切って、測定終わったら戻す」。
+- **1 mA：** 実機の電源は読み戻しが 1 mA 刻み（11/20、ZV9X に −0.00804 A を書くと −0.00800 A）で、`InterfaceATF2_Ext.set_correctors` は読み戻しが 1 秒以内に 0.1 mA 以内でないと 3 回書き直して失敗を返す。1 mm 方式の 2 回目以降の振り幅（比例で出す値）は 1 mA 単位にならないので、その台は「skipped: setting not confirmed」になっていた（11/19 も、1 mA 単位でない振り幅の 8 台が 2 周目に測られていない）。
+  - 補正電磁石が A のとき（実機）、撮る直前に振り幅を 1 mA 単位に丸める（最小 1 mA、上限を超えるなら切り捨て、上限まで 1 mA も無ければハードの上限でスキップ）。書く値も 1 mA 単位。ログに「amplitude 0.018902 -> 0.019 A (the supply is set in 1 mA steps)」。
+  - それでもインターフェースが失敗を返したら、10 秒以内に読み戻しが 1 mA 以内に入れば続ける（BBA の `4e2350c` と同じ）。
+  - gauss·m（RF-Track）は丸めない。
+- **六極：** 前から START で `switch_off_sextupoles`、終わりに `reset_sextupoles` を呼んでいたが、戻す値はメモリだけで、1 台 1 秒しか待たず、届かなくても進んでいた。11/19 は 16:20 まで六極が公称値（SF6FF 15.794 A、SD4FF 29.014 A など）、16:54 以降と 11/20 の全部のフォルダで 0 だった（切ったまま戻っていない）。
+  - 統合版では、測定の worker が雑音の測定の前に六極を読み、記録（`sysid_settings.json` の `sextupoles`：before、source、off_at、restored_at）に書いてから 0 にし、読み戻しが 0.01 A 以内になるまで最大 60 秒待つ。届かなければエラーで止める（台は動かさない）。
+  - 終わったとき（最後まで・STOP・エラー）、窓が記録した値に戻して最大 60 秒待つ。戻らなければ、戻す値を窓に出す。
+  - START で全部 0 のとき：同じフォルダの記録に「切ったまま戻していない」値があればその値に戻す。無ければ 0 のまま（ログに WARNING）。
+  - 前の窓（`SysID_GUI.py` 単体）は前と同じ動き。
+- `tests/sim_gui_launcher.py --amps`：補正電磁石を A にし、電源を実機と同じにする（1 mA 単位で効き、読み戻しは 1 mA 刻み、0.1 mA 以内でないと失敗を返す）。`--no-ma-rounding` で丸めを外した前の動きを見られる。
+- `tests/sim_bba_gui_launcher.py --sextupoles-on`：BBA の窓の「FF sextupoles off during BBA」を外して開く。selftest は六極の切り替えも通し、六極を戻す前と後の軌道を出す。
+- **確かめ：**
+  - 単体テスト 40 件、窓の確かめ 25 項目が通った。
+  - 既定の 8 台 10 面：六極を切って（記録に before と off_at）、終わりに戻した（restored_at）。10 面とも採用。
+  - `--amps`：10 面とも採用。丸めた台は 7 回（例 ZV10X 0.0065 → 0.006 A）。`--amps --no-ma-rounding`：10 面中 6 面が「skipped: setting not confirmed」（直す前の動き）。
