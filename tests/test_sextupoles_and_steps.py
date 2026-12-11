@@ -23,11 +23,14 @@ def test_on_grid_and_quantize():
 class FakeSextupoles:
     """Readback follows the setpoint after `lag` reads (a slow supply), or never (`stuck`)."""
 
-    def __init__(self, values, lag=0, stuck=()):
+    def __init__(self, values, lag=0, stuck=(), off=None, unreadable=()):
         self.sextupoles = list(values)
         self.bdes = dict(values)
         self.bact = dict(values)
         self.lag, self.stuck, self.reads = lag, set(stuck), 0
+        self.off = dict(off or {})          # {name: what the readback shows}: supply off, whatever the setpoint
+        self.unreadable = set(unreadable)   # readback gives no value
+        self.writes = []
 
     def get_sextupoles(self, names=None):
         self.reads += 1
@@ -36,11 +39,12 @@ class FakeSextupoles:
                 if n not in self.stuck:
                     self.bact[n] = self.bdes[n]
         names = self.sextupoles if names is None else names
-        return {"names": list(names), "bdes": np.array([self.bdes[n] for n in names]),
-                "bact": np.array([self.bact[n] for n in names])}
+        bact = [np.nan if n in self.unreadable else self.off.get(n, self.bact[n]) for n in names]
+        return {"names": list(names), "bdes": np.array([self.bdes[n] for n in names]), "bact": np.array(bact)}
 
     def set_sextupoles(self, names, values):
         self.reads = 0
+        self.writes.append(dict(zip(names, [float(v) for v in values])))
         for n, v in zip(names, values):
             self.bdes[n] = float(v)
 
@@ -57,20 +61,6 @@ def test_set_and_wait_slow_and_stuck():
     ok, now, waited, off = sx.set_and_wait(itf, {n: 0.0 for n in NOMINAL}, sleep=lambda s: None, clock=clock,
                                            wait_s=5)
     assert not ok and list(off) == ["SD4FF"] and abs(off["SD4FF"] - 29.014) < 1e-9
-
-
-def test_values_to_restore():
-    now = {n: 0.0 for n in NOMINAL}
-    # a run of this folder switched them off and did not set them back (11/19): the recorded values
-    values, source = sx.values_to_restore(now, {"before": NOMINAL, "off_at": "t", "restored_at": None})
-    assert values == NOMINAL and "record" in source
-    # set back then: what is read now
-    values, source = sx.values_to_restore(now, {"before": NOMINAL, "restored_at": "t2"})
-    assert values == now and source == "read at START"
-    # on now: what is read now, whatever the record says
-    values, source = sx.values_to_restore(dict(NOMINAL), {"before": {n: 1.0 for n in NOMINAL}})
-    assert values == NOMINAL
-    assert sx.all_zero(now.values()) and not sx.all_zero(NOMINAL.values()) and not sx.all_zero([])
 
 
 def test_difference_error_matches_the_spread_of_d_o():
@@ -98,7 +88,75 @@ def test_an_unread_sextupole_is_never_written():
     """A value the PV did not give (NaN) is never written (2026-12-11)."""
     import pytest
     itf = FakeSextupoles(NOMINAL)
-    assert sx.unread({"SF6FF": 1.0, "SD4FF": np.nan}) == ["SD4FF"] and sx.unread(NOMINAL) == []
+    switch, zero, unread = sx.plan({"SF6FF": (1.0, 1.0), "SD4FF": (np.nan, np.nan), "SK1FF": (0.0, 0.3)},
+                                   names=["SF6FF", "SD4FF", "SK1FF", "SK2FF"])
+    assert list(switch) == ["SF6FF"] and zero == ["SK1FF"] and unread == ["SD4FF", "SK2FF"]
     with pytest.raises(sx.SextupoleError, match="SD4FF"):
         sx.set_and_wait(itf, {"SF6FF": 0.0, "SD4FF": np.nan}, sleep=lambda s: None)
     assert itf.bdes == NOMINAL  # nothing written, not even SF6FF
+
+
+def quiet(*_a, **_k):
+    pass
+
+
+def fast():
+    """sleep and clock for the waits: every poll is one second, no real waiting."""
+    ticks = iter(range(1000000))
+    return {"sleep": lambda s: None, "clock": lambda: float(next(ticks))}
+
+
+def test_set_0_and_supplies_off_are_left_alone_and_do_not_stop():
+    """12/11 on the machine: every sextupole at set 0 (file 0) and the readback, I(A), not 0: the run stopped after
+    60 s waiting for 0. Now nothing is written, nothing is waited for, nothing is set back."""
+    zeros = {n: 0.0 for n in NOMINAL}
+    itf = FakeSextupoles(zeros, off={"SF6FF": 0.31, "SD4FF": -0.05}, unreadable={"SK1FF"})
+    switched, record = sx.switch_off(itf, list(NOMINAL), log=quiet, **fast())
+    assert switched == {} and itf.writes == [] and record["left_as_they_are"] == list(NOMINAL)
+    assert sx.set_back(itf, switched) == (True, 0.0, "") and itf.writes == []
+
+
+def test_only_the_sextupoles_that_are_on_are_switched_and_set_back():
+    values = {"SF6FF": 15.794, "SD4FF": 0.0, "SK1FF": -0.116}
+    itf = FakeSextupoles(values, lag=2)
+    switched, record = sx.switch_off(itf, list(values), log=quiet, **fast())
+    assert set(switched) == {"SF6FF", "SK1FF"} and itf.writes == [{"SF6FF": 0.0, "SK1FF": 0.0}]
+    assert record["before"] == {"SF6FF": 15.794, "SK1FF": -0.116} and record["left_as_they_are"] == ["SD4FF"]
+    assert itf.bdes == {"SF6FF": 0.0, "SD4FF": 0.0, "SK1FF": 0.0}
+    ok, _waited, problem = sx.set_back(itf, switched, **fast())
+    assert ok and problem == "" and itf.bdes == values
+
+
+def test_a_supply_that_is_off_or_unreadable_does_not_stop_the_run():
+    """Setpoint on but the supply off (readback 0, or an offset), or no readback: switched off and set back without
+    a stop; the readback is expected where it was at START."""
+    values = {"SF6FF": 15.794, "SD4FF": 29.014, "SK1FF": -0.116}
+    itf = FakeSextupoles(values, off={"SF6FF": 0.0, "SD4FF": 0.04}, unreadable={"SK1FF"})
+    switched, record = sx.switch_off(itf, list(values), log=quiet, **fast())
+    assert set(switched) == set(values) and "readback_not_at_0" in record   # SD4FF reads 0.04: a warning only
+    assert set(record["readback_not_at_0"]) == {"SD4FF"}
+    ok, _waited, problem = sx.set_back(itf, switched, **fast())
+    assert ok and itf.bdes == values   # readbacks back where they were at START (0, 0.04, none)
+
+
+def test_a_sextupole_that_does_not_follow_is_a_warning_at_the_end():
+    values = {"SF6FF": 15.794}
+    itf = FakeSextupoles(values, stuck={"SF6FF"})
+    switched, record = sx.switch_off(itf, ["SF6FF"], log=quiet, **fast())
+    assert switched and record["readback_not_at_0"] == {"SF6FF": 15.794}
+    itf.bact["SF6FF"] = 3.0   # not where it was at START
+    clock = iter(range(1000)).__next__
+    ok, _now, waited, off = sx.set_and_wait(itf, {"SF6FF": 15.794}, expect={"SF6FF": 15.794}, sleep=lambda s: None,
+                                            clock=clock, wait_s=5)
+    assert off == {"SF6FF": 3.0}
+    assert not ok and "SF6FF expected +15.79, readback +3" in sx.off_text({"SF6FF": 15.794}, {"SF6FF": 3.0})
+
+
+def test_left_off_note_is_information_only():
+    earlier = {"before": NOMINAL, "off_at": "2026-11-19T16:54", "restored_at": None}
+    note = sx.left_off_note(list(NOMINAL), earlier)
+    assert "SF6FF" in note and "set them by hand" in note
+    assert sx.left_off_note(list(NOMINAL), dict(earlier, restored_at="t")) == ""
+    itf = FakeSextupoles({n: 0.0 for n in NOMINAL})
+    switched, record = sx.switch_off(itf, list(NOMINAL), earlier=earlier, log=quiet, **fast())
+    assert switched == {} and itf.writes == [] and "note" in record   # nothing written from the record

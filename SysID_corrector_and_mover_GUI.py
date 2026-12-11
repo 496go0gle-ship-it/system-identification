@@ -224,42 +224,26 @@ class CombinedWorker(QMWorker):
         self._sequence = list(sequence) if sequence is not None else self._read_sequence()
         self._baseline = None  # latest estimate of the orbit with nothing moved, {"x", "y"} in self.bpms order
         self.outcomes = []     # (label, iteration, decision, reason, attempts, amplitude, n_ok, n_down, max |dO|)
-        self.sextupoles_to_restore = None  # {name: value} once this worker has switched them off (sextupoles.py)
+        self.sextupoles_to_restore = None  # {name: (setpoint, readback)} switched off by this worker (sextupoles.py)
 
     def _switch_off_sextupoles(self):
         """FF sextupoles to 0 for the whole SysID, before the noise measurement; the window sets them back when the
-        run ends (finished, STOP or error). Raises SextupoleError when they do not read 0 (2026-12-11)."""
+        run ends (finished, STOP or error). Only those whose setpoint is not 0 are switched; a sextupole at 0, with
+        its supply off, or without a value is left as it is, and nothing here stops the run (2026-12-11)."""
         names = sx.names_of(self.interface)
         if not names:
             print("Sextupoles: this interface has none; nothing switched")
             return
-        now = sx.read(self.interface, names)
-        setpoints = {n: v[0] for n, v in now.items()}
-        missing = sx.unread(setpoints) + [n for n in names if n not in setpoints]
-        if missing:  # 2026-12-11: without the values read now they could not be set back: switch nothing
-            raise sx.SextupoleError(f"the sextupoles {', '.join(missing)} gave no value at START; SysID stops before "
-                                    f"anything is switched or moved")
         earlier = (self.record.data.get("sextupoles") if self.record is not None else None) or {}
-        restore, source = sx.values_to_restore(setpoints, earlier)
-        print(f"Sextupoles at START: {sx.text(setpoints)}")
-        if sx.all_zero(restore.values()):
-            print("  WARNING: every sextupole is already 0 at START (nothing to set back at the end). If they should "
-                  "be on, ask the operators for their values: they are not known here")
-        elif source != "read at START":
-            print(f"  they read 0 now: the values set back at the end are those of {source}: {sx.text(restore)}")
-        self.sextupoles_to_restore = restore
+        try:
+            switched, info = sx.switch_off(self.interface, names, earlier=earlier)
+        except Exception as exc:  # reading failed before anything was written: go on without switching
+            print(f"WARNING: the sextupoles could not be read ({exc}); left as they are")
+            switched, info = {}, {"error": str(exc), "before": {}, "left_as_they_are": names}
+        self.sextupoles_to_restore = switched or None
         if self.record is not None:
-            self.record.update_sextupoles({"before": restore, "source": source, "read_at_start": setpoints,
-                                           "off_at": now_text(), "restored_at": None})
-            self.record.add_event("sextupoles off", {"before": restore, "source": source})
-        if sx.all_zero(setpoints.values()) and sx.all_zero(v[1] for v in now.values()):
-            return
-        ok, reading, waited, off = sx.set_and_wait(self.interface, {n: 0.0 for n in names})
-        if not ok:
-            raise sx.SextupoleError(
-                f"the sextupoles did not read 0 within {sx.WAIT_S:g} s ({sx.off_text({n: 0.0 for n in names}, off)}). "
-                f"SysID stops here; they are set back to {sx.text(restore)}")
-        print(f"Sextupoles switched off (all within {sx.TOLERANCE:g} of 0 after {waited:.1f} s); set back when the run ends")
+            self.record.update_sextupoles(info)
+            self.record.add_event("sextupoles off", {"switched": info["before"], "left": info["left_as_they_are"]})
 
     def _read_sequence(self):
         try:
@@ -1453,25 +1437,26 @@ class MainWindow(CorrectorSysIDWindow):
         return
 
     def _reset_sextupoles(self):
-        """Set the sextupoles back to the values the worker recorded, wait for the readback, say so when not reached."""
+        """Set back the sextupoles the worker switched off, wait for their readbacks of START, say so when not reached."""
         worker = self.worker
-        targets = getattr(worker, "sextupoles_to_restore", None)
-        if not targets:
+        switched = getattr(worker, "sextupoles_to_restore", None)
+        if not switched:
             return
         worker.sextupoles_to_restore = None
         record = getattr(worker, "record", None)
+        targets = {n: v[0] for n, v in switched.items()}
 
         def wait(seconds):
             QApplication.processEvents()
             time.sleep(seconds)
 
         try:
-            ok, _now, waited, off = sx.set_and_wait(self.interface, targets, sleep=wait)
-            problem = "" if ok else sx.off_text(targets, off)
+            ok, waited, problem = sx.set_back(self.interface, switched, sleep=wait)
         except Exception as exc:
             ok, waited, problem = False, 0.0, str(exc)
         if ok:
-            print(f"Sextupoles set back (all within {sx.TOLERANCE:g} after {waited:.1f} s): {sx.text(targets)}")
+            print(f"Sextupoles set back (readbacks as at START, within {sx.TOLERANCE:g}, after {waited:.1f} s): "
+                  f"{sx.text(targets)}")
             if record is not None:
                 record.update_sextupoles({"restored_at": now_text()})
                 record.add_event("sextupoles set back", {"values": targets})
@@ -1480,9 +1465,9 @@ class MainWindow(CorrectorSysIDWindow):
         if record is not None:
             record.add_event("sextupoles not set back", {"values": targets, "problem": problem})
         QMessageBox.warning(self, "Sextupoles",
-                            f"The FF sextupoles were not confirmed back at the values they had before SysID "
-                            f"({sx.WAIT_S:g} s):\n{problem}\n\nSet them by hand to:\n{sx.text(targets)}\n\n"
-                            f"(The values are also in sysid_settings.json of the data folder, under 'sextupoles'.)")
+                            f"The FF sextupoles switched off for SysID were not confirmed back ({sx.WAIT_S:g} s):\n"
+                            f"{problem}\n\nTheir setpoints before SysID:\n{sx.text(targets)}\n\n"
+                            f"(Also in sysid_settings.json of the data folder, under 'sextupoles'.)")
 
     def _on_mode_finished(self):
         super()._on_mode_finished()
